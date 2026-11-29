@@ -1,0 +1,204 @@
+kk: HB_KK_MEMLOG counts render encoder restarts and the GPU time of spikes
+
+Every 15 s, per frame: renderings begun (vkCmdBeginRendering), render encoders started, and why a rendering's
+encoder was ended and started again (compute work inside the rendering, a barrier that splits it, a new color
+attachment map, an occlusion query chunk, sample locations). A spike line also gives the GPU busy time since the
+previous present (from the commit feedback, a frame or two late). Forza Horizon 6: about 300 renderings and 210
+render encoders a frame, 1-7 restarts (compute): the passes come from the application's renderings, not from
+splits in the driver.
+---
+ src/kosmickrisp/vulkan/kk_bo.c         | 29 ++++++++++++++++++++++++++---
+ src/kosmickrisp/vulkan/kk_bo.h         |  5 ++++-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c |  4 ++++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   | 10 ++++++++++
+ 4 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 0c0f215..db0e342 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -127,6 +127,7 @@ hb_frame_count(enum hb_frame_counter counter, uint64_t n)
+ }
+ 
+ struct hb_frame_snap {
++   double gpu_busy_s;
+    uint64_t counters[HB_FRAME_COUNTERS];
+    int64_t programs;
+    uint64_t allocators, pageins, swapins, decompressions;
+@@ -161,6 +162,7 @@ hb_frame_snapshot(struct hb_frame_snap *snap)
+  * and GPU start, per 15 s window. */
+ static struct {
+    simple_mtx_t mtx;
++   double busy_total; /* since the start, for spikes */
+    double last_end, busy, longest, queued;
+    uint64_t count, long_count;
+ } hb_gpu = {.mtx = SIMPLE_MTX_INITIALIZER};
+@@ -172,8 +174,10 @@ hb_frame_gpu(double commit, double start, double end)
+       return;
+    simple_mtx_lock(&hb_gpu.mtx);
+    const double from = MAX2(start, hb_gpu.last_end);
+-   if (end > from)
++   if (end > from) {
+       hb_gpu.busy += end - from;
++      hb_gpu.busy_total += end - from;
++   }
+    if (end > hb_gpu.last_end)
+       hb_gpu.last_end = end;
+    hb_gpu.count++;
+@@ -198,6 +202,7 @@ static struct {
+    uint64_t frames, window_frames, window_spikes, logged;
+    double window_sum_ms;
+    uint32_t histogram[HB_FRAME_BUCKETS];
++   uint64_t window_counters[HB_FRAME_COUNTERS];
+    struct hb_frame_snap prev;
+ } hb_frame = {.mtx = SIMPLE_MTX_INITIALIZER};
+ 
+@@ -209,6 +214,9 @@ hb_frame_present(void)
+    const uint64_t now = os_time_get_nano();
+    struct hb_frame_snap snap;
+    hb_frame_snapshot(&snap);
++   simple_mtx_lock(&hb_gpu.mtx);
++   snap.gpu_busy_s = hb_gpu.busy_total;
++   simple_mtx_unlock(&hb_gpu.mtx);
+ 
+    simple_mtx_lock(&hb_frame.mtx);
+    if (hb_frame.last_ns == 0u) {
+@@ -233,13 +241,14 @@ hb_frame_present(void)
+          mesa_loge("kk spike: %.0f ms (average %.1f): machine page-ins %" PRIu64 ", swap-ins %" PRIu64
+                    ", decompressions %" PRIu64 "; programs compiled %" PRId64 ", sparse binds %" PRIu64
+                    ", command buffers re-recorded %" PRIu64 ", new command allocators %" PRIu64
+-                   ", vkQueueSubmit CPU %.1f ms",
++                   ", vkQueueSubmit CPU %.1f ms; GPU busy %.0f ms in that time (feedback lags a frame or two)",
+                    ms, avg, snap.pageins - p->pageins, snap.swapins - p->swapins,
+                    snap.decompressions - p->decompressions, snap.programs - p->programs,
+                    snap.counters[HB_FRAME_SPARSE_BINDS] - p->counters[HB_FRAME_SPARSE_BINDS],
+                    snap.counters[HB_FRAME_RERECORDS] - p->counters[HB_FRAME_RERECORDS],
+                    snap.allocators - p->allocators,
+-                   (snap.counters[HB_FRAME_SUBMIT_NS] - p->counters[HB_FRAME_SUBMIT_NS]) / 1e6);
++                   (snap.counters[HB_FRAME_SUBMIT_NS] - p->counters[HB_FRAME_SUBMIT_NS]) / 1e6,
++                   (snap.gpu_busy_s - p->gpu_busy_s) * 1e3);
+       }
+    } else {
+       /* the average follows normal frames only */
+@@ -267,6 +276,20 @@ hb_frame_present(void)
+       hb_gpu.busy = hb_gpu.longest = hb_gpu.queued = 0.0;
+       hb_gpu.count = 0u;
+       simple_mtx_unlock(&hb_gpu.mtx);
++      {
++         const double f = (double)hb_frame.window_frames;
++         const uint64_t *c = snap.counters, *w = hb_frame.window_counters;
++         mesa_loge("kk render encoders per frame: %.1f renderings, %.1f encoders; restarts: compute %.1f, barrier %.1f, "
++                   "color map %.1f, occlusion %.1f, sample locations %.1f",
++                   (c[HB_FRAME_RENDERINGS] - w[HB_FRAME_RENDERINGS]) / f,
++                   (c[HB_FRAME_RENDER_ENCODERS] - w[HB_FRAME_RENDER_ENCODERS]) / f,
++                   (c[HB_FRAME_SPLIT_COMPUTE] - w[HB_FRAME_SPLIT_COMPUTE]) / f,
++                   (c[HB_FRAME_SPLIT_BARRIER] - w[HB_FRAME_SPLIT_BARRIER]) / f,
++                   (c[HB_FRAME_SPLIT_COLOR_MAP] - w[HB_FRAME_SPLIT_COLOR_MAP]) / f,
++                   (c[HB_FRAME_SPLIT_OCCLUSION] - w[HB_FRAME_SPLIT_OCCLUSION]) / f,
++                   (c[HB_FRAME_SPLIT_SAMPLE_LOCATIONS] - w[HB_FRAME_SPLIT_SAMPLE_LOCATIONS]) / f);
++         memcpy(hb_frame.window_counters, snap.counters, sizeof(snap.counters));
++      }
+       memset(hb_frame.histogram, 0, sizeof(hb_frame.histogram));
+       hb_frame.window_frames = hb_frame.window_spikes = 0u;
+       hb_frame.window_sum_ms = 0.0;
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index 31cd149..e3ef988 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -65,7 +65,10 @@ void hb_memlog_note(unsigned counter, int delta);
+ struct kk_device;
+ void hb_memlog_tick(struct kk_device *dev);
+ /* HB_KK_MEMLOG frame spikes: what happened between two presents that took long */
+-enum hb_frame_counter { HB_FRAME_SPARSE_BINDS, HB_FRAME_RERECORDS, HB_FRAME_SUBMIT_NS, HB_FRAME_COUNTERS };
++enum hb_frame_counter { HB_FRAME_SPARSE_BINDS, HB_FRAME_RERECORDS, HB_FRAME_SUBMIT_NS,
++   /* render encoders: renderings begun, encoders started, and why a rendering's encoder was ended and restarted */
++   HB_FRAME_RENDERINGS, HB_FRAME_RENDER_ENCODERS, HB_FRAME_SPLIT_COMPUTE, HB_FRAME_SPLIT_BARRIER,
++   HB_FRAME_SPLIT_COLOR_MAP, HB_FRAME_SPLIT_OCCLUSION, HB_FRAME_SPLIT_SAMPLE_LOCATIONS, HB_FRAME_COUNTERS };
+ void hb_frame_count(enum hb_frame_counter counter, uint64_t n);
+ void hb_frame_present(void);
+ /* GPU start/end of a committed Metal command buffer (seconds, one clock) and its commit time */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index be81503..74e2765 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "kk_cmd_buffer.h"
++#include "kk_bo.h"
+ 
+ #include "kk_buffer.h"
+ #include "kk_cmd_pool.h"
+@@ -480,6 +481,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    kk_encoder_hb_queue_wait(cmd, cmd->metal.render, true);
+    kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
+    kk_cb_record_count(&cmd->record.render_passes);
++   hb_frame_count(HB_FRAME_RENDER_ENCODERS, 1u);
+    if (state->render.samples > 1u) {
+       kk_cb_record_count(&cmd->record.msaa_render_passes);
+       cmd->record.max_samples =
+@@ -539,6 +541,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ {
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      hb_frame_count(HB_FRAME_SPLIT_COMPUTE, 1u);
+       kk_apply_attachment_store_ops(cmd, true);
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+@@ -775,6 +778,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+        */
+       if (cmd->state.gfx.render.samples > 1 ||
+           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
++         hb_frame_count(HB_FRAME_SPLIT_BARRIER, 1u);
+          kk_apply_attachment_store_ops(cmd, true);
+          cs_end(cmd);
+          cs_start_render(cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index f4bfd02..cb37464 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -15,6 +15,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(hb_skip_empty_passes, "HB_KK_SKIP_EMPTY_PASSES", fals
+ 
+ #include "kk_buffer.h"
+ #include "kk_cmd_buffer.h"
++#include "kk_bo.h"
+ #include "kk_format.h"
+ #include "kk_image_view.h"
+ #include "kk_physical_device.h"
+@@ -287,6 +288,7 @@ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                      const VkRenderingInfo *pRenderingInfo)
+ {
++   hb_frame_count(HB_FRAME_RENDERINGS, 1u);
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+@@ -999,6 +1001,8 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+    bool needs_restart = kk_flush_sample_locations(cmd);
++   const bool hb_sample_restart = needs_restart;
++   bool hb_occlusion_restart = false;
+    bool color_attachment_map_changed = false;
+ 
+    /* An occlusion query of another chunk of the occlusion heap: Metal writes
+@@ -1014,6 +1018,7 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+          dev->occlusion_queries.chunks[gfx->occlusion.chunk]->bo->map);
+       gfx->occlusion.pass_chunk = gfx->occlusion.chunk;
+       needs_restart = true;
++      hb_occlusion_restart = true;
+    }
+ 
+    if (IS_DIRTY(COLOR_ATTACHMENT_MAP)) {
+@@ -1039,6 +1044,11 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+     * current encoder and prepare to restart it */
+    bool active_render = cmd->metal.render != NULL;
+    if (needs_restart && active_render) {
++      hb_frame_count(color_attachment_map_changed ? HB_FRAME_SPLIT_COLOR_MAP
++                     : hb_occlusion_restart       ? HB_FRAME_SPLIT_OCCLUSION
++                     : hb_sample_restart          ? HB_FRAME_SPLIT_SAMPLE_LOCATIONS
++                                                  : HB_FRAME_SPLIT_COLOR_MAP,
++                     1u);
+       if (!color_attachment_map_changed) {
+          /* Sample locations changed and color attachment map didn't. */
+          kk_apply_attachment_store_ops(cmd, true);
