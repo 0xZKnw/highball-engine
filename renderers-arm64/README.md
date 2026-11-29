@@ -94,6 +94,8 @@ vkd3d-proton or DXVK yet.
   Frame Generation and DLSS Super Resolution evaluations into MetalFX frame interpolation and temporal upscaling
   through KosmicKrisp `0017` and `0013`.
 - `0019` the stretched fullscreen swapchain blit uses a 16-tap Catmull-Rom filter instead of bilinear.
+- `0020` `VKD3D_HB_PASS_LOG=1` counts render passes ended by call site and logs the busiest every 15 s. In Forza
+  Horizon 6, 72 % end in OMSetRenderTargets and 23 % in Barrier: the game's own passes.
 
 ### DXVK (master of 2026-10-09, 1cad6cd)
 
