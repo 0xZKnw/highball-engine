@@ -1,0 +1,98 @@
+kk: HB_KK_MEMLOG also counts sparse images, sparse buffer views and residency textures
+
+With thousands of placement sparse textures appearing as Forza Horizon 6 enters a city (residency set
+8 -> 7,707) and ~7 GB of IOAccelerator memory outside any heap, the memlog table now tells them apart:
+sparse images and their virtual pages, sparse texel buffer views and the pages they cover, and the
+residency textures of sparse residency buffers. Diagnostics only, off without HB_KK_MEMLOG=1.
+---
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -27,9 +27,11 @@
+ } hb_sites[HB_MEMLOG_SITES];
+ static unsigned hb_nsites;
+ static uint64_t hb_live_B, hb_reported_B;
+-static int64_t hb_counters[3];
++static int64_t hb_counters[8];
+ static struct kk_device *hb_dev;
+-static const char *const hb_counter_names[3] = {"graphics programs", "compute programs", "shader objects"};
++static const char *const hb_counter_names[8] = {"graphics programs", "compute programs", "shader objects",
++   "sparse images", "sparse image pages created (virtual)", "sparse buffer views", "sparse view pages (virtual)",
++   "sparse buffer residency textures"};
+ static simple_mtx_t hb_mtx = SIMPLE_MTX_INITIALIZER;
+ DEBUG_GET_ONCE_BOOL_OPTION(hb_kk_memlog, "HB_KK_MEMLOG", false)
+ 
+@@ -37,7 +39,7 @@
+ hb_memlog_report_locked(void)
+ {
+    mesa_loge("kk memlog: %" PRIu64 " MiB live in %u call sites", hb_live_B >> 20, hb_nsites);
+-   for (unsigned i = 0; i < 3; i++)
++   for (unsigned i = 0; i < 8; i++)
+       mesa_loge("kk memlog:   %8" PRId64 " %s", hb_counters[i], hb_counter_names[i]);
+    if (hb_dev) {
+       uint64_t s[9];
+@@ -88,7 +90,7 @@
+ void
+ hb_memlog_note(unsigned counter, int delta)
+ {
+-   if (!debug_get_option_hb_kk_memlog() || counter >= 3)
++   if (!debug_get_option_hb_kk_memlog() || counter >= 8)
+       return;
+    simple_mtx_lock(&hb_mtx);
+    hb_counters[counter] += delta;
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -208,6 +208,8 @@
+    sparse->level_page[sparse->mtl_tail_level] = page;
+    sparse->layer_pages = page + tail_pages;
+ 
++   hb_memlog_note(3, 1);
++   hb_memlog_note(4, (int)MIN2(sparse->layer_pages * layout->layers, INT32_MAX));
+    return VK_SUCCESS;
+ }
+ 
+@@ -386,6 +388,7 @@
+                        "sparse buffer of %" PRIu64 " pages",
+                        pages);
+    kk_device_add_allocation_to_residency_set(dev, sparse->residency);
++   hb_memlog_note(7, 1);
+    sparse->residency_gpu_id = mtl_texture_get_gpu_resource_id(sparse->residency);
+    return VK_SUCCESS;
+ }
+@@ -467,6 +470,7 @@
+    }
+    if (sparse->residency) {
+       kk_device_remove_allocation_from_residency_set(dev, sparse->residency);
++      hb_memlog_note(7, -1);
+       mtl_release(sparse->residency);
+    }
+    simple_mtx_destroy(&sparse->lock);
+@@ -539,6 +543,8 @@
+       }
+    }
+    list_addtail(&view->sparse_link, &sparse->views);
++   hb_memlog_note(5, 1);
++   hb_memlog_note(6, (int)MIN2(view->sparse_page_count, INT32_MAX));
+    p_atomic_inc(&sparse->refcount);
+    view->sparse = sparse;
+    simple_mtx_unlock(&sparse->lock);
+@@ -554,6 +560,8 @@
+    simple_mtx_lock(&sparse->lock);
+    list_del(&view->sparse_link);
+    simple_mtx_unlock(&sparse->lock);
++   hb_memlog_note(5, -1);
++   hb_memlog_note(6, -(int)MIN2(view->sparse_page_count, INT32_MAX));
+ 
+    kk_device_remove_allocation_from_residency_set(
+       dev, view->mtl_texel_buffer_handle);
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -680,6 +680,9 @@
+ {
+    if (plane->resident)
+       kk_image_plane_remove_from_residency_set(dev, plane);
++   if (plane->mtl_handle != NULL &&
++       (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
++      hb_memlog_note(3, -1);
+    if (plane->mtl_handle != NULL)
+       mtl_release(plane->mtl_handle);
+    if (plane->mtl_handle_array != NULL)
