@@ -84,6 +84,16 @@ vkd3d-proton or DXVK yet.
   sharpening kept (2026-11-19). No frame time against stock FSR and no second FSR 3.1 game yet. MetalFX scales by at
   most 3x, so FSR Ultra Performance at a display height not divisible by 3 asks for more than that and, with the
   switch on, gets a plain stretch instead of an upscale.
+- `0015` `HB_VKD3D_CONFIG=log_memory_budget` logs allocations, frees and reserved-to-committed fallbacks at ERR
+  ("HB memlog"), to tell vkd3d-proton's memory from the driver's.
+- `0016` VkHbFrameInfo (camera near/far, field of view, frame time from FSR 3.1's constants) chained to the temporal
+  upscale, for frame generation.
+- `0017` the frame before its HUD for frame generation (VkHbHudlessInfo, `HB_KK_FRAMEGEN=1`): each back buffer gets a
+  copy taken just before the frame's first blended draw.
+- `0018` IHbFrameInterpolation on command lists (`Interpolate`, `Upscale`): an NGX provider (fh6-compat's) turns DLSS
+  Frame Generation and DLSS Super Resolution evaluations into MetalFX frame interpolation and temporal upscaling
+  through KosmicKrisp `0017` and `0013`.
+- `0019` the stretched fullscreen swapchain blit uses a 16-tap Catmull-Rom filter instead of bilinear.
 
 ### DXVK (master of 2026-10-09, 1cad6cd)
 
