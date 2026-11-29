@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fh6-compat <noreply@localhost>
+Date: Sun, 29 Nov 2026 13:10:00 +0100
+Subject: [PATCH] vkd3d: the frame before its HUD, for frame generation (VkHbHudlessInfo)
+
+With HB_KK_FRAMEGEN=1 and a driver that upscales (hb_upscale_supported), each swapchain back buffer gets a copy
+of itself. The first blended draw into a back buffer in a frame (the scene is resolved into it opaquely, the HUD
+is blended over it) first copies the back buffer into that copy, once per frame; Present() then knows whether the
+frame has it. The present blit names it with a vkCmdBlitImage2 carrying a VkHbHudlessInfo (the back buffer with
+its HUD in finalImage), which the driver records and does not execute: KosmicKrisp's frame generation then
+interpolates the scene alone and lays the HUD over the frames it makes. A draw inside a D3D12 render pass takes
+no copy (ending the pass would replay its load operations); the first three copies are logged.
+---
+--- a/include/private/vkd3d_hb_upscale.h
++++ b/include/private/vkd3d_hb_upscale.h
+@@ -67,4 +67,18 @@
+     float deltaTime;    /* seconds since the previous frame */
+ } VkHbFrameInfo;
+ 
++/* Frame generation's HUD-less frame (vkd3d-proton sets it up when HB_KK_FRAMEGEN=1). Just before the game draws its
++ * first blended pass (its HUD) into a swapchain back buffer, the back buffer is copied aside. At present, a
++ * vkCmdBlitImage2 from that copy to the presented image with this structure in its pNext chain tells the driver
++ * which copy goes with the frame: a driver that knows the structure records it and blits nothing; a driver that
++ * does not never gets the call (vkd3d-proton only makes it when the driver upscales, see hb_upscale_supported). */
++#define VK_STRUCTURE_TYPE_HB_HUDLESS_INFO ((VkStructureType)1000999302)
++
++typedef struct VkHbHudlessInfo
++{
++    VkStructureType sType;
++    const void *pNext;
++    VkImage finalImage; /* the game's back buffer, HUD included (srcImage is the same frame before its HUD) */
++} VkHbHudlessInfo;
++
+ #endif /* __VKD3D_HB_UPSCALE_H */
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1141,6 +1141,11 @@
+ 
+     uint32_t flags;
+ 
++    /* Highball (HB_KK_FRAMEGEN): a swapchain back buffer's copy before its HUD, owned by the back buffer, and
++     * whether this frame still waits for that copy (1) or has it (0). */
++    struct d3d12_resource *hb_hudless;
++    uint32_t hb_hudless_armed;
++
+     /* To keep track of initial layout. */
+     VkImageLayout common_layout;
+     D3D12_RESOURCE_STATES initial_state;
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -3828,6 +3828,12 @@
+     d3d_destruction_notifier_free(&resource->destruction_notifier);
+ 
+     vkd3d_view_map_destroy(&resource->view_map, resource->device);
++
++    if (resource->hb_hudless)
++    {
++        vkd3d_resource_decref((ID3D12Resource *)&resource->hb_hudless->ID3D12Resource_iface);
++        resource->hb_hudless = NULL;
++    }
+ 
+     vkd3d_descriptor_debug_unregister_cookie(device->descriptor_qa_global_info, resource->res.cookie);
+ 
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -116,6 +116,7 @@
+ {
+     uint64_t begin_frame_time_ns;
+     uint32_t user_index;
++    bool hb_hudless; /* Highball: the back buffer's HUD-less copy is this frame's */
+     DXGI_FORMAT dxgi_format;
+     DXGI_COLOR_SPACE_TYPE dxgi_color_space_type;
+     DXGI_VK_HDR_METADATA dxgi_hdr_metadata;
+@@ -782,6 +783,36 @@
+ 
+     return d3d12_resource_create_committed(device, &resource_desc, &heap_props, D3D12_HEAP_FLAG_NONE,
+             D3D12_RESOURCE_STATE_PRESENT, NULL, 0, NULL, NULL, ppResource);
++}
++
++/* Highball (HB_KK_FRAMEGEN=1, with a driver that upscales): each back buffer gets a copy of itself for the frame
++ * before its HUD, which the command lists fill (d3d12_command_list_hb_capture_hudless) and the present blit hands to
++ * the driver (VkHbHudlessInfo). Without it, frame generation runs as before, on the frame with its HUD. */
++static void dxgi_vk_swap_chain_hb_allocate_hudless(struct dxgi_vk_swap_chain *chain, struct d3d12_resource *backbuffer)
++{
++    static int enabled = -1;
++    struct d3d12_resource *hudless;
++    char env[8];
++
++    if (enabled < 0)
++    {
++        enabled = vkd3d_get_env_var("HB_KK_FRAMEGEN", env, sizeof(env)) && env[0] == '1' &&
++                chain->queue->device->hb_upscale_supported;
++        if (enabled)
++            ERR("Highball: frame generation gets the frame before its HUD.\n");
++    }
++    if (!enabled)
++        return;
++
++    if (FAILED(dxgi_vk_swap_chain_allocate_user_buffer(chain, &chain->desc, &hudless)))
++    {
++        ERR("Highball: no HUD-less copy of the back buffer.\n");
++        return;
++    }
++    vkd3d_resource_incref((ID3D12Resource *)&hudless->ID3D12Resource_iface);
++    ID3D12Resource2_Release(&hudless->ID3D12Resource_iface);
++    backbuffer->hb_hudless = hudless;
++    vkd3d_atomic_uint32_store_explicit(&backbuffer->hb_hudless_armed, 1, vkd3d_memory_order_relaxed);
+ }
+ 
+ static HRESULT dxgi_vk_swap_chain_reallocate_user_buffers(struct dxgi_vk_swap_chain *chain)
+@@ -823,6 +854,8 @@
+         /* We need to hold a private reference to the resource, not a public one. */
+         vkd3d_resource_incref((ID3D12Resource *)&chain->user.backbuffers[i]->ID3D12Resource_iface);
+         ID3D12Resource2_Release(&chain->user.backbuffers[i]->ID3D12Resource_iface);
++
++        dxgi_vk_swap_chain_hb_allocate_hudless(chain, chain->user.backbuffers[i]);
+ 
+         view_info.format = chain->user.backbuffers[i]->format->vk_format;
+         view_info.image = chain->user.backbuffers[i]->res.vk_image;
+@@ -1143,6 +1176,11 @@
+     request->swap_interval = SyncInterval;
+     request->dxgi_format = chain->user.backbuffers[chain->user.index]->desc.Format;
+     request->user_index = chain->user.index;
++    /* The copy was taken (armed went to 0) by a command list of this frame; the next frame of this back buffer
++     * waits for its own. */
++    request->hb_hudless = chain->user.backbuffers[chain->user.index]->hb_hudless &&
++            !vkd3d_atomic_uint32_exchange_explicit(&chain->user.backbuffers[chain->user.index]->hb_hudless_armed,
++                    1, vkd3d_memory_order_acq_rel);
+     request->dxgi_color_space_type = chain->user.dxgi_color_space_type;
+     request->dxgi_hdr_metadata = chain->user.dxgi_hdr_metadata;
+     request->modifies_hdr_metadata = chain->user.modifies_hdr_metadata;
+@@ -2645,6 +2683,41 @@
+     {
+         image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+         image_barrier[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
++    }
++
++    /* Highball: tells the driver which HUD-less copy goes with the image it is about to present. The driver
++     * records it and blits nothing. */
++    if (chain->request.hb_hudless && !blank_present && user_backbuffer->hb_hudless)
++    {
++        VkHbHudlessInfo hudless_info;
++        VkBlitImageInfo2 marker;
++        VkImageBlit2 marker_region;
++
++        memset(&hudless_info, 0, sizeof(hudless_info));
++        hudless_info.sType = VK_STRUCTURE_TYPE_HB_HUDLESS_INFO;
++        hudless_info.finalImage = user_backbuffer->res.vk_image;
++        memset(&marker_region, 0, sizeof(marker_region));
++        marker_region.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
++        marker_region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++        marker_region.srcSubresource.layerCount = 1;
++        marker_region.dstSubresource = marker_region.srcSubresource;
++        marker_region.srcOffsets[1].x = (int)chain->desc.Width;
++        marker_region.srcOffsets[1].y = (int)chain->desc.Height;
++        marker_region.srcOffsets[1].z = 1;
++        marker_region.dstOffsets[1].x = (int)chain->present.backbuffer_width;
++        marker_region.dstOffsets[1].y = (int)chain->present.backbuffer_height;
++        marker_region.dstOffsets[1].z = 1;
++        memset(&marker, 0, sizeof(marker));
++        marker.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
++        marker.pNext = &hudless_info;
++        marker.srcImage = user_backbuffer->hb_hudless->res.vk_image;
++        marker.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
++        marker.dstImage = chain->present.vk_backbuffer_images[swapchain_index];
++        marker.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
++        marker.regionCount = 1;
++        marker.pRegions = &marker_region;
++        marker.filter = VK_FILTER_NEAREST;
++        VK_CALL(vkCmdBlitImage2(vk_cmd, &marker));
+     }
+ 
+     image_barrier[0].dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -8648,7 +8648,96 @@
+     else
+     {
+         VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &list->rendering_info.info));
++    }
++}
++
++/* Highball (HB_KK_FRAMEGEN): the first blended draw into a swapchain back buffer in a frame starts the game's HUD
++ * (the scene is resolved into the back buffer opaquely, then the HUD goes over it). Just before it, the back buffer
++ * is copied into its HUD-less copy, for frame generation to interpolate the scene alone and lay the HUD over it. */
++static void d3d12_command_list_hb_capture_hudless(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    const VkPipelineColorBlendAttachmentState *blend;
++    struct d3d12_resource *backbuffer;
++    static uint32_t logged;
++    VkDependencyInfo dependency_info;
++    VkCopyImageInfo2 copy_info;
++    VkMemoryBarrier2 barrier;
++    VkImageCopy2 region;
++
++    backbuffer = list->rtvs[0].resource;
++    if (!backbuffer || !backbuffer->hb_hudless || !list->state || !d3d12_pipeline_state_is_graphics(list->state))
++        return;
++    if (!vkd3d_atomic_uint32_load_explicit(&backbuffer->hb_hudless_armed, vkd3d_memory_order_relaxed))
++        return;
++    if (!list->state->graphics.rt_count)
++        return;
++    blend = &list->state->graphics.blend_attachments[0];
++    /* A blend that drops the destination is an opaque write */
++    if (!blend->blendEnable || !(blend->colorWriteMask & 0x7) ||
++            (blend->dstColorBlendFactor == VK_BLEND_FACTOR_ZERO &&
++             (blend->colorBlendOp == VK_BLEND_OP_ADD || blend->colorBlendOp == VK_BLEND_OP_SUBTRACT)))
++        return;
++    /* Ending a D3D12 render pass early would replay its load operations (a clear) when it resumes */
++    if (list->is_inside_render_pass)
++    {
++        static bool logged_render_pass;
++        if (!logged_render_pass)
++        {
++            logged_render_pass = true;
++            ERR("Highball: the HUD starts inside a D3D12 render pass; no HUD-less frame.\n");
++        }
++        return;
+     }
++    if (vkd3d_atomic_uint32_compare_exchange(&backbuffer->hb_hudless_armed, 1, 0,
++            vkd3d_memory_order_acq_rel, vkd3d_memory_order_relaxed) != 1)
++        return;
++
++    if (vkd3d_atomic_uint32_increment(&logged, vkd3d_memory_order_relaxed) <= 3)
++        ERR("Highball: HUD-less frame taken before a blended draw (src %u dst %u op %u, %u render targets, %ux%u).\n",
++                blend->srcColorBlendFactor, blend->dstColorBlendFactor, blend->colorBlendOp,
++                list->state->graphics.rt_count, (unsigned int)backbuffer->desc.Width, backbuffer->desc.Height);
++
++    d3d12_command_list_end_current_render_pass(list, false);
++    d3d12_command_list_end_transfer_batch(list);
++
++    memset(&barrier, 0, sizeof(barrier));
++    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    memset(&dependency_info, 0, sizeof(dependency_info));
++    dependency_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dependency_info.memoryBarrierCount = 1;
++    dependency_info.pMemoryBarriers = &barrier;
++    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dependency_info));
++
++    memset(&region, 0, sizeof(region));
++    region.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
++    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    region.srcSubresource.layerCount = 1;
++    region.dstSubresource = region.srcSubresource;
++    region.extent.width = backbuffer->desc.Width;
++    region.extent.height = backbuffer->desc.Height;
++    region.extent.depth = 1;
++    memset(&copy_info, 0, sizeof(copy_info));
++    copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
++    copy_info.srcImage = backbuffer->res.vk_image;
++    copy_info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    copy_info.dstImage = backbuffer->hb_hudless->res.vk_image;
++    copy_info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    copy_info.regionCount = 1;
++    copy_info.pRegions = &region;
++    VK_CALL(vkCmdCopyImage2(list->cmd.vk_command_buffer, &copy_info));
++
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dependency_info));
++
++    list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+ }
+ 
+ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list,
+@@ -8656,6 +8745,9 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct d3d12_graphics_pipeline_state *graphics;
++
++    if (pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS)
++        d3d12_command_list_hb_capture_hudless(list);
+ 
+     d3d12_command_list_end_transfer_batch(list);
+     d3d12_command_list_flush_rtas_batch(list);
