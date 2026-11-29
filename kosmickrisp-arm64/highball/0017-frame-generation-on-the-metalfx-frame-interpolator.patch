@@ -1,0 +1,2569 @@
+kk: HB_KK_FRAMEGEN=1, frame generation on MetalFX's frame interpolator
+
+A game that upscales through the driver's temporal upscale (0013, fed by vkd3d-proton's HB_VKD3D_METALFX_FSR)
+already hands the driver its depth and motion vectors every frame. With vkd3d-proton's VkHbFrameInfo (the camera
+planes, field of view and frame time, chained to the upscale) that is what MTL4FXFrameInterpolator needs.
+
+When the command buffer that blits a finished frame to its drawable is submitted, the driver takes a drawable of
+its own from the same layer, has the interpolator write the frame between the previous finished frame and this
+one into it (the interpolator keeps the previous color itself, macOS 27), and presents it; the real frame's
+drawable is then held back for half the measured frame time (wsi_metal_layer_hb_hold_next). A frame without a
+temporal upscale since the last present (menus, videos, loading) is presented alone and resets the history, as
+does a frame time over 250 ms. The layer keeps three drawables and they are not framebuffer-only, so the result
+can be copied into one when the interpolator cannot write it directly.
+
+Off without the variable. Needs
+macOS 27 (requiresPrevColorTexture, content size). Not measured yet.
+
+The game's HUD is kept out of the interpolation. vkd3d-proton (renderers-arm64/vkd3d-proton 0017) copies each
+swapchain back buffer aside just before the frame's first blended draw into it, and at present names that
+HUD-less copy with a VkHbHudlessInfo on a vkCmdBlitImage2 that the driver records and does not execute. Before
+interpolating, a small compute pass compares the frame with and without its HUD: the scene goes to the
+interpolator as its color, and every pixel the HUD changed goes into the interpolator's UI texture,
+which it lays over the frame it makes instead of moving it with the scene's motion vectors. Without a HUD-less
+copy for the frame, the whole frame is the scene and the UI texture is empty. The aspect ratio given to the
+interpolator is the render size's, and a field of view over 100 degrees from FSR's tangent is taken for a
+horizontal one (HB_KK_FG_FOV=v or h decides instead).
+
+The HUD's own transparency is kept: MetalFX lays the UI texture over the frame it makes as premultiplied alpha
+(out = ui.rgb + (1 - ui.a) * scene, measured), so for every pixel the HUD changed the split takes the smallest
+alpha that explains the change from the HUD-less frame (F = a * U + (1 - a) * H) and writes ui = F - (1 - a) * H.
+A see-through panel (minimap, speedometer background) shows the interpolated scene moving behind it, and a still
+frame comes out exactly as the game drew it.
+
+The depth and motion vectors each upscale read are copied aside in the upscale's own command buffer
+(mtl_framegen_snapshot, three copies) since the game's textures already hold the next frame's by present time.
+Creating /tmp/hbfg/dump writes the next two interpolations' inputs and outputs there as raw files.
+
+A motion guard follows the interpolator (on by default, HB_KK_FG_GUARD=0 turns it off, HB_KK_FG_GUARD=start,full
+sets its range in fractions of the render width, 0.06,0.10 by default). At 240 km/h and 20-25 real frames a second
+the road next to the camera moves 250-750 render pixels from one real frame to the next: MetalFX then draws
+misplaced patches of road with straight edges and copies of the car under the car. The interpolator writes into a
+texture of its own and a compute pass writes the drawable: where the largest motion vector in a diamond of taps up
+to 72 render pixels around a pixel passes the range, the pixel is mixed with the real frame's. Fast road moves at
+the real frame rate; the sky, the scenery, the car (still on screen) and the HUD stay interpolated. Checked on a
+dumped frame from FH6: patches and copies gone, about 40 % of that frame from the real one. A line every 600
+frames says how often and how much it stepped in.
+
+Dark ghosts behind the car: the road under the player's car lies in its shadow, which stays still on screen with the
+car while the road's motion vectors say the road runs down the screen, so the interpolator drags black patches of
+shadow behind the car in every generated frame (a black flicker at ordinary speeds, below the motion guard). The
+guard pass keeps a copy of the previous real frame; where a pixel moves more than 0.015 of the render width and the
+interpolated pixel is darker by more than 0.08 (luminance) than the darkest of both real frames in a 13x13 pixel
+neighbourhood, it takes the real frame's pixel. On a dumped FH6 frame this left 401 of 62611 such pixels, none in
+the lower half; balloons and trees kept. HB_KK_FG_DARKFIX=0 turns it off, HB_KK_FG_DARKFIX=margin,motion tunes it.
+
+The split and the guard each have one argument table per allocator slot, and the guard rebuilds the real frame
+from the split's copies (scene, and the premultiplied HUD over it) instead of reading the game's image again. With
+one table each, filled again for the next frame while the GPU had not yet run this frame's passes, the guard could
+read the next back buffer, which the game was already drawing into: the fast-moving part of the picture, where the
+guard takes the real frame, flickered black in game, never in a dump (a dump waits for the GPU, so nothing races).
+
+The application's own frame generation (VkHbFrameInterpolateInfo, sType 1000999303): a vkCmdBlitImage2 from the
+HUD-less frame to the image a frame generator wants filled, with depth, motion vectors, UI, jitter, motion vector
+scale, near/far, field of view, aspect, frame time and world-to-view / view-to-clip matrices chained. vkd3d-proton
+records it for a DLSS Frame Generation provider (the NGX core of fh6-compat, which receives Streamline's
+DLSS-G evaluations); the driver encodes MTL4FXFrameInterpolator into the command buffer with its own state
+(kk_hb_interpolate) and skips the present-time generation while that path is used.
+
+HB_KK_FG_SCALE=percent (or fg_scale=percent in $WINEPREFIX/drive_c/hb-ngx/options.txt, read live) runs the
+interpolator at a reduced size: the HUD-less frame is shrunk, interpolated without UI, brought back with a
+Catmull-Rom filter and the premultiplied HUD laid over it at full size. Measured on an M5: the interpolator's cost
+follows its output pixels (7.2 ms at 2560x1662, 3.7 ms at 1707x1108). HB_KK_FI_PREV=0 lets MetalFX keep the
+previous color itself; by default the driver keeps its own copy and passes prevColorTexture.
+
+At 17-25 real frames a second (Forza Horizon 6 on a base M5) frame generation made the game feel worse than
+without it: the real frame rate dropped and every other frame was a lower-resolution interpolation. It is meant
+for real frame rates of 40 and more.
+---
+ src/kosmickrisp/bridge/meson.build          |    4 +-
+ src/kosmickrisp/bridge/mtl_framegen.h       |   86 +++
+ src/kosmickrisp/bridge/mtl_framegen.m       | 1606 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/kosmickrisp/bridge/stubs/mtl_framegen.c |   53 ++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c      |    2 +
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h      |    2 +
+ src/kosmickrisp/vulkan/kk_cmd_meta.c        |   13 +
+ src/kosmickrisp/vulkan/kk_device.h          |    2 +
+ src/kosmickrisp/vulkan/kk_hb_upscale.c      |  320 ++++++++++++
+ src/kosmickrisp/vulkan/kk_hb_upscale.h      |   87 ++++
+ src/kosmickrisp/vulkan/kk_image_layout.c    |   11 +
+ src/kosmickrisp/vulkan/kk_queue.c           |    5 +
+ src/kosmickrisp/vulkan/kk_wsi.c             |    7 +
+ src/vulkan/wsi/wsi_common_metal_layer.m     |   41 +-
+ 14 files changed, 2235 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index f55b11a..46b035f 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -24,6 +24,7 @@ if host_machine.system() == 'darwin'
+     'mtl_sampler.m',
+     'mtl_sync.m',
+     'mtl_texture.m',
++    'mtl_framegen.m',
+     'mtl_upscaler.m',
+     'ns_process_info.m',
+   )
+@@ -43,6 +44,7 @@ else
+     'stubs/mtl_sampler.c',
+     'stubs/mtl_sync.c',
+     'stubs/mtl_texture.c',
++    'stubs/mtl_framegen.c',
+     'stubs/mtl_upscaler.c',
+     'stubs/ns_process_info.c',
+   )
+@@ -56,7 +58,7 @@ mtl_bridge_dependencies = [
+ if host_machine.system() == 'darwin'
+   mtl_bridge_dependencies += dependency(
+     'appleframeworks',
+-    modules : ['Foundation', 'MetalFX']
++    modules : ['Foundation', 'MetalFX', 'QuartzCore']
+   )
+ endif
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_framegen.h b/src/kosmickrisp/bridge/mtl_framegen.h
+new file mode 100644
+index 0000000..119d539
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_framegen.h
+@@ -0,0 +1,86 @@
++/*
++ * Copyright 2026 fh6-compat
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_FRAMEGEN_H
++#define MTL_FRAMEGEN_H 1
++
++#include "mtl_types.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Frame generation on MetalFX's frame interpolator (macOS 27). One state per device. */
++typedef void mtl_framegen;
++
++struct mtl_framegen_frame {
++   mtl_texture *color;  /* the finished frame, at the output size */
++   /* optional: the game's frame before its HUD, and the same frame with it (both at the output size, in the
++    * game's format); the interpolator then moves the scene alone and lays the HUD over it */
++   mtl_texture *hudless;
++   mtl_texture *final;
++   mtl_texture *depth;  /* at the render size, as the temporal upscale got it */
++   mtl_texture *motion;
++   uint32_t content_width;
++   uint32_t content_height;
++   float jitter_x;
++   float jitter_y;
++   float motion_scale_x;
++   float motion_scale_y;
++   float near_plane;
++   float far_plane;
++   float fov_y_degrees;
++   float delta_time; /* seconds */
++   bool depth_reversed;
++   bool reset;
++};
++
++bool mtl_framegen_supported(mtl_device *device);
++
++/* Copies the depth and motion vectors the temporal upscale just read into the next of the interpolator's own
++ * copies, in command_buffer (the upscale's): the game's own textures hold the next frame's by the time the
++ * interpolator runs, at present. Returns retained copies, or false (nothing encoded) when it cannot. */
++bool mtl_framegen_snapshot(mtl_framegen *framegen, mtl_device *device,
++                           mtl_command_queue *queue,
++                           mtl_command_buffer *command_buffer,
++                           mtl_texture *depth, mtl_texture *motion,
++                           mtl_texture **depth_copy, mtl_texture **motion_copy);
++mtl_framegen *mtl_new_framegen(void);
++void mtl_framegen_destroy(mtl_framegen *framegen, mtl_command_queue *queue);
++
++/* Interpolates between the previous finished frame and frame->color, and presents the result on a
++ * drawable of its own, taken from the layer of next_drawable (the drawable frame->color is about to be
++ * blitted to and presented on). Returns false, having presented nothing, when it cannot. */
++bool mtl_framegen_present(mtl_framegen *framegen, mtl_device *device,
++                          mtl_compiler *compiler, mtl_command_queue *queue,
++                          void *next_drawable,
++                          const struct mtl_framegen_frame *frame);
++
++/* The application's own frame generation: one interpolated frame between the previous call's color and this one's,
++ * encoded into command_buffer (the driver's, recording) and written to output. */
++struct mtl_framegen_interp {
++   mtl_texture *color;  /* the frame without its HUD, at the output size */
++   mtl_texture *ui;     /* optional: the HUD, premultiplied, with its alpha */
++   mtl_texture *depth;  /* render size */
++   mtl_texture *motion;
++   mtl_texture *output;
++   uint32_t content_width, content_height; /* of depth and motion; 0 = whole */
++   float jitter_x, jitter_y;
++   float motion_scale_x, motion_scale_y;
++   float near_plane, far_plane;
++   float fov_y_degrees, aspect_ratio;
++   float delta_time;
++   bool depth_reversed;
++   bool reset;
++   bool has_matrices;
++   float world_to_view[16]; /* row-major for row vectors (D3D) */
++   float view_to_clip[16];
++};
++
++bool mtl_framegen_interpolate(mtl_framegen *framegen, mtl_device *device,
++                              mtl_compiler *compiler, mtl_command_queue *queue,
++                              mtl_command_buffer *command_buffer,
++                              const struct mtl_framegen_interp *in);
++
++#endif
+diff --git a/src/kosmickrisp/bridge/mtl_framegen.m b/src/kosmickrisp/bridge/mtl_framegen.m
+new file mode 100644
+index 0000000..50dfb28
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_framegen.m
+@@ -0,0 +1,1606 @@
++/*
++ * Copyright 2026 fh6-compat
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_framegen.h"
++
++#include <Metal/Metal.h>
++#include <MetalFX/MetalFX.h>
++#include <QuartzCore/CAMetalLayer.h>
++#include <simd/simd.h>
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <time.h>
++
++#define MTL_FRAMEGEN_ALLOCATORS 4
++/* argument tables of the reduced resolution passes, in the application's command buffers: more than the frames in flight */
++#define MTL_FRAMEGEN_LO_TABLES 8
++/* Frames whose upscale can run before the previous frame's interpolation: the swapchain latency (2) plus one */
++#define MTL_FRAMEGEN_SNAPSHOTS 3
++
++struct mtl_framegen_state {
++   id<MTL4FXFrameInterpolator> interpolator;
++   id<MTLTexture> output; /* only when the drawable cannot be the interpolator's output */
++   id<MTLResidencySet> residency;
++   id<MTL4CommandQueue> residency_queue;
++   id<MTL4CommandBuffer> command_buffer;
++   id<MTL4CommandAllocator> allocators[MTL_FRAMEGEN_ALLOCATORS];
++   uint32_t next_allocator;
++   /* the scene and the HUD apart (mtl_framegen_split) */
++   id<MTLComputePipelineState> split;
++   /* one argument table per allocator slot: the GPU may read a table after the CPU fills the next frame's */
++   id<MTL4ArgumentTable> split_args[MTL_FRAMEGEN_ALLOCATORS];
++   id<MTLTexture> scene, ui;
++   bool split_failed;
++   /* the depth and motion vectors of the last upscales (mtl_framegen_snapshot), in their own residency set:
++    * the recording threads fill them while the submitting thread interpolates */
++   id<MTLTexture> snap_depth[MTL_FRAMEGEN_SNAPSHOTS], snap_motion[MTL_FRAMEGEN_SNAPSHOTS];
++   uint32_t next_snap;
++   id<MTLResidencySet> snap_residency;
++   bool snap_failed;
++   /* the motion guard (mtl_framegen_guard): where the scene moved too far for the interpolator, the real frame */
++   id<MTLComputePipelineState> guard;
++   id<MTL4ArgumentTable> guard_args[MTL_FRAMEGEN_ALLOCATORS];
++   id<MTLBuffer> guard_params; /* one slot per allocator */
++   bool guard_init, guard_off, guard_failed;
++   float guard_start, guard_full; /* fractions of the render width */
++   float dark_margin, dark_mv;    /* luminance; fraction of the render width (0 turns the dark-ghost fix off) */
++   uint64_t guard_frames, guard_frames_hit;
++   double guard_share_sum, dark_share_sum;
++   /* the previous real frame, for the dark-ghost fix */
++   id<MTLTexture> prev;
++   bool prev_valid;
++   /* debugging: creating /tmp/hbfg/dump writes the next two interpolations' inputs and outputs there */
++   uint32_t dump_left, dump_serial;
++   id<MTLSharedEvent> dump_event;
++   uint64_t dump_value;
++   MTLPixelFormat color_format, depth_format, motion_format, output_format, ui_format;
++   /* application path: our own copy of the previous color, given to MetalFX (HB_KK_FI_PREV=0: MetalFX keeps it) */
++   id<MTLTexture> interp_prev;
++   bool interp_prev_valid;
++   int interp_explicit_prev; /* -1 unknown */
++   NSUInteger input_width, input_height, output_width, output_height;
++   /* application path at reduced resolution (fg_scale below 100, mtl_framegen_lo_scale): the frame without HUD is
++    * shrunk, interpolated at that size, brought back with a Catmull-Rom filter and the HUD laid over it at full size */
++   int lo_percent;                      /* the interpolator's; 100 when at full size */
++   id<MTLTexture> lo_color, lo_prev, lo_out;
++   bool lo_prev_valid;
++   id<MTLComputePipelineState> lo_down, lo_up;
++   id<MTL4ArgumentTable> lo_args[2 * MTL_FRAMEGEN_LO_TABLES];
++   id<MTLBuffer> lo_params;
++   uint32_t lo_next;
++   bool lo_failed;
++   bool needs_reset;
++   bool failed;
++   uint32_t logged;
++   uint64_t frames;
++};
++
++static void
++mtl_framegen_log(struct mtl_framegen_state *s, uint32_t bit, const char *message)
++{
++   if (s->logged & bit)
++      return;
++   s->logged |= bit;
++   fprintf(stderr, "kk: frame generation: %s\n", message);
++}
++
++bool
++mtl_framegen_supported(mtl_device *device)
++{
++   @autoreleasepool {
++      if (@available(macOS 27.0, *))
++         return [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:(id<MTLDevice>)device];
++      return false;
++   }
++}
++
++static id<MTLTexture>
++mtl_framegen_snap_texture(struct mtl_framegen_state *s, id<MTLDevice> dev, id<MTLTexture> *slot,
++                          id<MTLTexture> like)
++{
++   if (*slot && (*slot).pixelFormat == like.pixelFormat && (*slot).width == like.width &&
++       (*slot).height == like.height)
++      return *slot;
++   if (*slot) {
++      [s->snap_residency removeAllocation:*slot];
++      [*slot release];
++      *slot = nil;
++   }
++   MTLTextureDescriptor *td =
++      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:like.pixelFormat
++                                                         width:like.width
++                                                        height:like.height
++                                                     mipmapped:NO];
++   td.storageMode = MTLStorageModePrivate;
++   td.usage = MTLTextureUsageShaderRead | (like.usage & MTLTextureUsageRenderTarget);
++   *slot = [dev newTextureWithDescriptor:td];
++   if (*slot)
++      [s->snap_residency addAllocation:*slot];
++   return *slot;
++}
++
++bool
++mtl_framegen_snapshot(mtl_framegen *framegen, mtl_device *device,
++                      mtl_command_queue *queue,
++                      mtl_command_buffer *command_buffer,
++                      mtl_texture *depth_in, mtl_texture *motion_in,
++                      mtl_texture **depth_copy, mtl_texture **motion_copy)
++{
++   struct mtl_framegen_state *s = framegen;
++   if (!s || s->snap_failed || !queue)
++      return false;
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      id<MTLTexture> depth = (id<MTLTexture>)depth_in, motion = (id<MTLTexture>)motion_in;
++      if (depth.mipmapLevelCount != 1 || motion.mipmapLevelCount != 1 ||
++          depth.textureType != MTLTextureType2D || motion.textureType != MTLTextureType2D)
++         return false;
++      if (!s->snap_residency) {
++         MTLResidencySetDescriptor *rd = [[[MTLResidencySetDescriptor alloc] init] autorelease];
++         rd.initialCapacity = 2 * MTL_FRAMEGEN_SNAPSHOTS;
++         NSError *error = nil;
++         s->snap_residency = [dev newResidencySetWithDescriptor:rd error:&error];
++         if (!s->snap_residency) {
++            s->snap_failed = true;
++            return false;
++         }
++         [(id<MTL4CommandQueue>)queue addResidencySet:s->snap_residency];
++      }
++      const uint32_t i = s->next_snap++ % MTL_FRAMEGEN_SNAPSHOTS;
++      id<MTLTexture> d = mtl_framegen_snap_texture(s, dev, &s->snap_depth[i], depth);
++      id<MTLTexture> m = mtl_framegen_snap_texture(s, dev, &s->snap_motion[i], motion);
++      [s->snap_residency commit];
++      [s->snap_residency requestResidency];
++      if (!d || !m) {
++         fprintf(stderr, "kk: frame generation: no copies of depth and motion; the game's own are used\n");
++         s->snap_failed = true;
++         return false;
++      }
++
++      id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)command_buffer;
++      id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
++      /* The game's writes to them, before; the interpolation, which reads the copies, after */
++      [enc barrierAfterQueueStages:MTLStageAll
++                      beforeStages:MTLStageBlit
++                 visibilityOptions:MTL4VisibilityOptionDevice];
++      [enc copyFromTexture:depth toTexture:d];
++      [enc copyFromTexture:motion toTexture:m];
++      [enc barrierAfterStages:MTLStageBlit
++            beforeQueueStages:MTLStageAll
++            visibilityOptions:MTL4VisibilityOptionDevice];
++      [enc endEncoding];
++      *depth_copy = (mtl_texture *)[d retain];
++      *motion_copy = (mtl_texture *)[m retain];
++      return true;
++   }
++}
++
++mtl_framegen *
++mtl_new_framegen(void)
++{
++   struct mtl_framegen_state *s = calloc(1, sizeof(*s));
++   if (s) {
++      s->needs_reset = true;
++      s->interp_explicit_prev = -1;
++   }
++   return s;
++}
++
++static void
++mtl_framegen_drop_texture(struct mtl_framegen_state *s, id<MTLTexture> *texture)
++{
++   if (*texture) {
++      [s->residency removeAllocation:*texture];
++      [s->residency commit];
++      [*texture release];
++      *texture = nil;
++   }
++}
++
++static void
++mtl_framegen_drop_interpolator(struct mtl_framegen_state *s)
++{
++   mtl_framegen_drop_texture(s, &s->output);
++   mtl_framegen_drop_texture(s, &s->scene);
++   mtl_framegen_drop_texture(s, &s->ui);
++   mtl_framegen_drop_texture(s, &s->prev);
++   s->prev_valid = false;
++   mtl_framegen_drop_texture(s, &s->lo_color);
++   mtl_framegen_drop_texture(s, &s->lo_prev);
++   mtl_framegen_drop_texture(s, &s->lo_out);
++   s->lo_prev_valid = false;
++   [s->interpolator release];
++   s->interpolator = nil;
++}
++
++void
++mtl_framegen_destroy(mtl_framegen *framegen, mtl_command_queue *queue)
++{
++   struct mtl_framegen_state *s = framegen;
++   if (!s)
++      return;
++   @autoreleasepool {
++      mtl_framegen_drop_interpolator(s);
++      if (s->interp_prev) {
++         [s->residency removeAllocation:s->interp_prev];
++         [s->interp_prev release];
++      }
++      if (s->residency_queue)
++         [s->residency_queue removeResidencySet:s->residency];
++      [s->residency_queue release];
++      [s->residency release];
++      [s->command_buffer release];
++      [s->split release];
++      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++) {
++         [s->split_args[i] release];
++         [s->guard_args[i] release];
++      }
++      [s->guard release];
++      [s->guard_params release];
++      [s->lo_down release];
++      [s->lo_up release];
++      for (uint32_t i = 0; i < 2 * MTL_FRAMEGEN_LO_TABLES; i++)
++         [s->lo_args[i] release];
++      [s->lo_params release];
++      for (uint32_t i = 0; i < MTL_FRAMEGEN_SNAPSHOTS; i++) {
++         [s->snap_depth[i] release];
++         [s->snap_motion[i] release];
++      }
++      if (s->snap_residency && queue)
++         [(id<MTL4CommandQueue>)queue removeResidencySet:s->snap_residency];
++      [s->snap_residency release];
++      [s->dump_event release];
++      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++)
++         [s->allocators[i] release];
++   }
++   free(s);
++}
++
++static bool
++mtl_framegen_prepare(struct mtl_framegen_state *s, id<MTLDevice> dev,
++                     id<MTL4Compiler> compiler, id<MTL4CommandQueue> queue,
++                     id<MTLTexture> color, id<MTLTexture> depth,
++                     id<MTLTexture> motion, id<MTLTexture> target)
++   API_AVAILABLE(macos(27.0))
++{
++   if (!s->command_buffer) {
++      s->command_buffer = [dev newCommandBuffer];
++      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++)
++         s->allocators[i] = [dev newCommandAllocator];
++      MTLResidencySetDescriptor *set_desc =
++         [[[MTLResidencySetDescriptor alloc] init] autorelease];
++      set_desc.initialCapacity = 4;
++      NSError *error = nil;
++      s->residency = [dev newResidencySetWithDescriptor:set_desc error:&error];
++      if (!s->command_buffer || !s->allocators[0] || !s->residency)
++         return false;
++      [queue addResidencySet:s->residency];
++      s->residency_queue = [queue retain];
++   }
++
++   if (s->interpolator && s->color_format == color.pixelFormat &&
++       s->depth_format == depth.pixelFormat &&
++       s->motion_format == motion.pixelFormat &&
++       s->output_format == target.pixelFormat &&
++       s->input_width == depth.width && s->input_height == depth.height &&
++       s->output_width == color.width && s->output_height == color.height)
++      return true;
++
++   mtl_framegen_drop_interpolator(s);
++   s->needs_reset = true;
++
++   MTLFXFrameInterpolatorDescriptor *desc =
++      [[[MTLFXFrameInterpolatorDescriptor alloc] init] autorelease];
++   desc.colorTextureFormat = color.pixelFormat;
++   desc.uiTextureFormat = color.pixelFormat;
++   desc.outputTextureFormat = target.pixelFormat;
++   desc.depthTextureFormat = depth.pixelFormat;
++   desc.motionTextureFormat = motion.pixelFormat;
++   desc.inputWidth = depth.width;
++   desc.inputHeight = depth.height;
++   desc.outputWidth = color.width;
++   desc.outputHeight = color.height;
++   /* The interpolator keeps the previous frame itself */
++   desc.requiresPrevColorTexture = NO;
++   s->interpolator = [desc newFrameInterpolatorWithDevice:dev compiler:compiler];
++   if (!s->interpolator)
++      return false;
++
++   /* What the interpolator gets as its color and its UI: the scene, and the HUD with an alpha of its own */
++   MTLTextureDescriptor *td =
++      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat
++                                                         width:color.width
++                                                        height:color.height
++                                                     mipmapped:NO];
++   td.storageMode = MTLStorageModePrivate;
++   td.usage = s->interpolator.colorTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++   s->scene = [dev newTextureWithDescriptor:td];
++   td.usage = s->interpolator.uiTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++   s->ui = [dev newTextureWithDescriptor:td];
++   if (!s->scene || !s->ui) {
++      mtl_framegen_drop_interpolator(s);
++      return false;
++   }
++   [s->residency addAllocation:s->scene];
++   [s->residency addAllocation:s->ui];
++   [s->residency commit];
++   [s->residency requestResidency];
++
++   s->color_format = color.pixelFormat;
++   s->depth_format = depth.pixelFormat;
++   s->motion_format = motion.pixelFormat;
++   s->output_format = target.pixelFormat;
++   s->input_width = depth.width;
++   s->input_height = depth.height;
++   s->output_width = color.width;
++   s->output_height = color.height;
++
++   fprintf(stderr,
++           "kk: frame generation: MetalFX interpolator %lux%lu (depth and motion %lux%lu), formats color %lu depth %lu "
++           "motion %lu output %lu, usages color %#lx depth %#lx motion %#lx output %#lx; drawable usage %#lx "
++           "framebufferOnly %d\n",
++           (unsigned long)color.width, (unsigned long)color.height,
++           (unsigned long)depth.width, (unsigned long)depth.height,
++           (unsigned long)color.pixelFormat, (unsigned long)depth.pixelFormat,
++           (unsigned long)motion.pixelFormat, (unsigned long)target.pixelFormat,
++           (unsigned long)s->interpolator.colorTextureUsage,
++           (unsigned long)s->interpolator.depthTextureUsage,
++           (unsigned long)s->interpolator.motionTextureUsage,
++           (unsigned long)s->interpolator.outputTextureUsage,
++           (unsigned long)target.usage, (int)target.framebufferOnly);
++   return true;
++}
++
++/* The game's frame before its HUD (hudless, H) and with it (final, F) give the HUD: every pixel the HUD changed. The
++ * scene is the frame before the HUD. The UI is premultiplied, as MetalFX lays it over the interpolated scene
++ * (out = ui.rgb + (1 - ui.a) * scene): F = a * U + (1 - a) * H with U in [0, 1] gives the smallest alpha a that
++ * explains the change (per channel (F - H) / (1 - H) when brighter, (H - F) / H when darker), and ui.rgb = F - (1 - a) * H.
++ * A see-through panel (minimap, speedometer) then shows the moving scene behind it, and a still frame comes out exactly
++ * as F. Both are written in the shown frame's format (the game's back buffer can be another one). */
++static const char *mtl_framegen_split_source =
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "kernel void hb_split(texture2d<float, access::read> hudless [[texture(0)]],\n"
++   "                     texture2d<float, access::read> final_frame [[texture(1)]],\n"
++   "                     texture2d<float, access::read> shown [[texture(2)]],\n"
++   "                     texture2d<float, access::write> scene [[texture(3)]],\n"
++   "                     texture2d<float, access::write> ui [[texture(4)]],\n"
++   "                     uint2 p [[thread_position_in_grid]])\n"
++   "{\n"
++   "   if (p.x >= scene.get_width() || p.y >= scene.get_height())\n"
++   "      return;\n"
++   "   float3 h = hudless.read(p).rgb;\n"
++   "   float3 f = final_frame.read(p).rgb;\n"
++   "   float3 d = f - h;\n"
++   "   float4 c = shown.read(p);\n"
++   "   bool hud = max(abs(d.r), max(abs(d.g), abs(d.b))) > 1.5 / 255.0;\n"
++   "   if (!hud) {\n"
++   "      scene.write(float4(c.rgb, 1.0), p);\n"
++   "      ui.write(float4(0.0), p);\n"
++   "      return;\n"
++   "   }\n"
++   "   float3 up = d / max(1.0 - h, 1.0 / 255.0);\n"
++   "   float3 down = -d / max(h, 1.0 / 255.0);\n"
++   "   float3 ac = select(down, up, d > 0.0);\n"
++   "   float a = saturate(max(ac.r, max(ac.g, ac.b)));\n"
++   "   /* near-opaque: take the shown pixel as it is */\n"
++   "   if (a > 250.0 / 255.0)\n"
++   "      a = 1.0;\n"
++   "   float3 u = clamp(c.rgb - (1.0 - a) * h, 0.0, a);\n"
++   "   scene.write(float4(h, 1.0), p);\n"
++   "   ui.write(float4(u, a), p);\n"
++   "}\n";
++
++static bool
++mtl_framegen_split(struct mtl_framegen_state *s, id<MTLDevice> dev, id<MTL4Compiler> compiler,
++                   id<MTL4ComputeCommandEncoder> encoder, uint32_t slot, id<MTLTexture> hudless,
++                   id<MTLTexture> final, id<MTLTexture> shown)
++   API_AVAILABLE(macos(27.0))
++{
++   if (!s->split && !s->split_failed) {
++      NSError *error = nil;
++      id<MTLLibrary> library =
++         [dev newLibraryWithSource:[NSString stringWithUTF8String:mtl_framegen_split_source]
++                           options:nil
++                             error:&error];
++      MTL4LibraryFunctionDescriptor *fn = [[[MTL4LibraryFunctionDescriptor alloc] init] autorelease];
++      fn.name = @"hb_split";
++      fn.library = library;
++      MTL4ComputePipelineDescriptor *pd = [[[MTL4ComputePipelineDescriptor alloc] init] autorelease];
++      pd.computeFunctionDescriptor = fn;
++      s->split = library ? [compiler newComputePipelineStateWithDescriptor:pd
++                                                       compilerTaskOptions:nil
++                                                                     error:&error]
++                         : nil;
++      [library release];
++      MTL4ArgumentTableDescriptor *ad = [[[MTL4ArgumentTableDescriptor alloc] init] autorelease];
++      ad.maxTextureBindCount = 5;
++      bool tables = s->split != nil;
++      for (uint32_t i = 0; tables && i < MTL_FRAMEGEN_ALLOCATORS; i++) {
++         s->split_args[i] = [dev newArgumentTableWithDescriptor:ad error:&error];
++         tables = s->split_args[i] != nil;
++      }
++      if (!tables) {
++         fprintf(stderr, "kk: frame generation: no HUD split (%s); the HUD moves with the scene\n",
++                 error ? error.localizedDescription.UTF8String : "?");
++         s->split_failed = true;
++      }
++   }
++   if (s->split_failed)
++      return false;
++
++   id<MTL4ArgumentTable> args = s->split_args[slot];
++   [args setTexture:hudless.gpuResourceID atIndex:0];
++   [args setTexture:final.gpuResourceID atIndex:1];
++   [args setTexture:shown.gpuResourceID atIndex:2];
++   [args setTexture:s->scene.gpuResourceID atIndex:3];
++   [args setTexture:s->ui.gpuResourceID atIndex:4];
++   [encoder setComputePipelineState:s->split];
++   [encoder setArgumentTable:args];
++   [encoder dispatchThreads:MTLSizeMake(shown.width, shown.height, 1)
++      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++   return true;
++}
++
++/* The motion guard. Past a certain motion per real frame the interpolator loses track of the scene: at 240 km/h and
++ * 20-25 real frames a second, the road next to the camera moves 250-750 pixels (render size) from one real frame to
++ * the next and MetalFX draws misplaced patches of road with straight edges and copies of the car under the car. Where
++ * the largest motion around a pixel (a diamond of taps 24 render pixels apart, up to 72 away: the interpolator fetches
++ * the bottom of the screen-still car from the fast road next to it) passes `start` render pixels,
++ * the interpolated pixel is mixed with the real frame's, fully at `full`: those pixels move at the real frame rate
++ * and everything else (sky, scenery, the car, the HUD) stays interpolated. Every 8th pixel of every 8th row that is
++ * mostly the real frame's is counted, for the log. */
++struct mtl_framegen_guard_params {
++   float out_to_mv[2];
++   float mv_scale[2];
++   float start;
++   float inv_ramp;
++   uint32_t mv_max[2];
++   uint32_t replaced;
++   uint32_t has_prev;
++   float dark_margin;
++   float dark_mv;
++   uint32_t dark_fixed;
++   uint32_t has_ui;
++};
++#define MTL_FRAMEGEN_GUARD_SLOT 256
++
++static const char *mtl_framegen_guard_source =
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "struct hb_guard_params {\n"
++   "   float2 out_to_mv;\n"
++   "   float2 mv_scale;\n"
++   "   float start;\n"
++   "   float inv_ramp;\n"
++   "   uint2 mv_max;\n"
++   "   atomic_uint replaced;\n"
++   "   uint has_prev;\n"
++   "   float dark_margin;\n"
++   "   float dark_mv;\n"
++   "   atomic_uint dark_fixed;\n"
++   "   uint has_ui;\n"
++   "};\n"
++   "static float hb_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
++   "kernel void hb_guard(texture2d<float, access::read> interpolated [[texture(0)]],\n"
++   "                     texture2d<float, access::read> scene [[texture(1)]],\n"
++   "                     texture2d<float, access::read> motion [[texture(2)]],\n"
++   "                     texture2d<float, access::write> target [[texture(3)]],\n"
++   "                     texture2d<float, access::read> prev_frame [[texture(4)]],\n"
++   "                     texture2d<float, access::read> ui [[texture(5)]],\n"
++   "                     device hb_guard_params &prm [[buffer(0)]],\n"
++   "                     uint2 p [[thread_position_in_grid]])\n"
++   "{\n"
++   "   if (p.x >= target.get_width() || p.y >= target.get_height())\n"
++   "      return;\n"
++   "   int2 base = int2((float2(p) + 0.5) * prm.out_to_mv);\n"
++   "   int2 hi = int2(prm.mv_max);\n"
++   "   float m = 0.0;\n"
++   "   for (int y = -2; y <= 2; y++)\n"
++   "      for (int x = -2; x <= 2; x++) {\n"
++   "         if (abs(x) + abs(y) > 3)\n"
++   "            continue;\n"
++   "         int2 q = clamp(base + int2(x, y) * 24, int2(0), hi);\n"
++   "         m = max(m, length(motion.read(uint2(q)).xy * prm.mv_scale));\n"
++   "      }\n"
++   "   float w = saturate((m - prm.start) * prm.inv_ramp);\n"
++   "   float4 c = interpolated.read(p);\n"
++   "   bool counted = (p.x & 7) == 0 && (p.y & 7) == 0;\n"
++   "   if (w > 0.5 && counted)\n"
++   "      atomic_fetch_add_explicit(&prm.replaced, 1u, memory_order_relaxed);\n"
++   "   /* dark ghosts: a moving pixel much darker than both real frames all around it (the shadow under the car,\n"
++   "    * screen-still, dragged along the road's motion vectors) */\n"
++   "   if (prm.has_prev != 0u && w < 1.0 && m > prm.dark_mv) {\n"
++   "      float mn = 1.0;\n"
++   "      int2 sz = int2(target.get_width(), target.get_height()) - 1;\n"
++   "      for (int y = -6; y <= 6; y += 6)\n"
++   "         for (int x = -6; x <= 6; x += 6) {\n"
++   "            uint2 q = uint2(clamp(int2(p) + int2(x, y), int2(0), sz));\n"
++   "            mn = min(mn, min(hb_luma(prev_frame.read(q).rgb), hb_luma(scene.read(q).rgb)));\n"
++   "         }\n"
++   "      float wd = saturate((mn - prm.dark_margin - hb_luma(c.rgb)) * 10.0);\n"
++   "      if (wd > 0.5 && counted)\n"
++   "         atomic_fetch_add_explicit(&prm.dark_fixed, 1u, memory_order_relaxed);\n"
++   "      w = max(w, wd);\n"
++   "   }\n"
++   "   if (w > 0.0) {\n"
++   "      /* the real frame, from this pass's own copies: the scene with the premultiplied HUD over it */\n"
++   "      float4 r = scene.read(p);\n"
++   "      if (prm.has_ui != 0u) {\n"
++   "         float4 u = ui.read(p);\n"
++   "         r.rgb = u.rgb + (1.0 - u.a) * r.rgb;\n"
++   "      }\n"
++   "      c = mix(c, r, w);\n"
++   "   }\n"
++   "   target.write(c, p);\n"
++   "}\n";
++
++static bool
++mtl_framegen_guard_prepare(struct mtl_framegen_state *s, id<MTLDevice> dev, id<MTL4Compiler> compiler)
++   API_AVAILABLE(macos(27.0))
++{
++   if (!s->guard_init) {
++      s->guard_init = true;
++      s->guard_start = 0.06f;
++      s->guard_full = 0.10f;
++      s->dark_margin = 0.08f;
++      s->dark_mv = 0.015f;
++      const char *dark = getenv("HB_KK_FG_DARKFIX");
++      if (dark && (!strcmp(dark, "0") || !strcmp(dark, "off"))) {
++         s->dark_mv = 0.0f;
++      } else if (dark) {
++         float a, b;
++         if (sscanf(dark, "%f,%f", &a, &b) == 2 && a >= 0.0f && b > 0.0f) {
++            s->dark_margin = a;
++            s->dark_mv = b;
++         }
++      }
++      fprintf(stderr, s->dark_mv > 0.0f ? "kk: frame generation: dark-ghost fix past a luminance gap of %.2f, on motion over %.3f of the render width\n"
++                                        : "kk: frame generation: dark-ghost fix off (HB_KK_FG_DARKFIX)\n",
++              s->dark_margin, s->dark_mv);
++      const char *env = getenv("HB_KK_FG_GUARD");
++      if (env && (!strcmp(env, "0") || !strcmp(env, "off"))) {
++         s->guard_off = true;
++      } else if (env) {
++         float a, b;
++         if (sscanf(env, "%f,%f", &a, &b) == 2 && a > 0.0f && b > a) {
++            s->guard_start = a;
++            s->guard_full = b;
++         }
++      }
++      fprintf(stderr, s->guard_off ? "kk: frame generation: motion guard off (HB_KK_FG_GUARD)\n"
++                                   : "kk: frame generation: motion guard from %.3f to %.3f of the render width\n",
++              s->guard_start, s->guard_full);
++   }
++   if (s->guard_off || s->guard_failed)
++      return false;
++   if (s->guard)
++      return true;
++
++   NSError *error = nil;
++   id<MTLLibrary> library =
++      [dev newLibraryWithSource:[NSString stringWithUTF8String:mtl_framegen_guard_source] options:nil error:&error];
++   MTL4LibraryFunctionDescriptor *fn = [[[MTL4LibraryFunctionDescriptor alloc] init] autorelease];
++   fn.name = @"hb_guard";
++   fn.library = library;
++   MTL4ComputePipelineDescriptor *pd = [[[MTL4ComputePipelineDescriptor alloc] init] autorelease];
++   pd.computeFunctionDescriptor = fn;
++   s->guard = library ? [compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error] : nil;
++   [library release];
++   MTL4ArgumentTableDescriptor *ad = [[[MTL4ArgumentTableDescriptor alloc] init] autorelease];
++   ad.maxTextureBindCount = 6;
++   ad.maxBufferBindCount = 1;
++   bool tables = s->guard != nil;
++   for (uint32_t i = 0; tables && i < MTL_FRAMEGEN_ALLOCATORS; i++) {
++      s->guard_args[i] = [dev newArgumentTableWithDescriptor:ad error:&error];
++      tables = s->guard_args[i] != nil;
++   }
++   s->guard_params = tables ? [dev newBufferWithLength:MTL_FRAMEGEN_GUARD_SLOT * MTL_FRAMEGEN_ALLOCATORS
++                                                        options:MTLResourceStorageModeShared]
++                                   : nil;
++   if (!s->guard || !tables || !s->guard_params) {
++      fprintf(stderr, "kk: frame generation: no motion guard (%s)\n",
++              error ? error.localizedDescription.UTF8String : "?");
++      [s->guard release];
++      s->guard = nil;
++      s->guard_failed = true;
++      return false;
++   }
++   memset(s->guard_params.contents, 0, s->guard_params.length);
++   [s->residency addAllocation:s->guard_params];
++   [s->residency commit];
++   [s->residency requestResidency];
++   return true;
++}
++
++/* Reads back what the slot's last guard pass counted (the allocator ring has finished with it) and fills it in */
++static void
++mtl_framegen_guard_encode(struct mtl_framegen_state *s, id<MTL4ComputeCommandEncoder> enc, uint32_t slot,
++                          id<MTLTexture> interpolated, id<MTLTexture> scene, id<MTLTexture> ui,
++                          id<MTLTexture> motion, id<MTLTexture> target, const struct mtl_framegen_frame *frame)
++   API_AVAILABLE(macos(27.0))
++{
++   struct mtl_framegen_guard_params *prm =
++      (struct mtl_framegen_guard_params *)((uint8_t *)s->guard_params.contents + slot * MTL_FRAMEGEN_GUARD_SLOT);
++   if (prm->mv_max[0]) {
++      const double cells = (double)((target.width + 7) / 8) * (double)((target.height + 7) / 8);
++      const double share = prm->replaced / cells;
++      s->guard_share_sum += share;
++      s->dark_share_sum += prm->dark_fixed / cells;
++      s->guard_frames++;
++      if (share > 0.001)
++         s->guard_frames_hit++;
++      if (s->guard_frames % 600 == 0) {
++         fprintf(stderr, "kk: frame generation: motion guard on %.0f %% of the last 600 frames, %.1f %% of the picture "
++                         "from the real frame on average; dark ghosts fixed on %.2f %% of the picture on average\n",
++                 100.0 * s->guard_frames_hit / 600.0, 100.0 * s->guard_share_sum / 600.0,
++                 100.0 * s->dark_share_sum / 600.0);
++         s->guard_frames_hit = 0;
++         s->guard_share_sum = 0.0;
++         s->dark_share_sum = 0.0;
++      }
++   }
++
++   const uint32_t cw = frame->content_width && frame->content_width <= motion.width ? frame->content_width
++                                                                                    : (uint32_t)motion.width;
++   const uint32_t ch = frame->content_height && frame->content_height <= motion.height ? frame->content_height
++                                                                                       : (uint32_t)motion.height;
++   const float start = s->guard_start * cw, full = s->guard_full * cw;
++   *prm = (struct mtl_framegen_guard_params){
++      .out_to_mv = {(float)cw / target.width, (float)ch / target.height},
++      .mv_scale = {frame->motion_scale_x, frame->motion_scale_y},
++      .start = start,
++      .inv_ramp = 1.0f / (full - start),
++      .mv_max = {cw - 1, ch - 1},
++      .has_prev = s->prev_valid && s->dark_mv > 0.0f,
++      .dark_margin = s->dark_margin,
++      .dark_mv = s->dark_mv * cw,
++      .has_ui = ui != nil,
++   };
++
++   id<MTL4ArgumentTable> args = s->guard_args[slot];
++   [args setTexture:interpolated.gpuResourceID atIndex:0];
++   [args setTexture:scene.gpuResourceID atIndex:1];
++   [args setTexture:motion.gpuResourceID atIndex:2];
++   [args setTexture:target.gpuResourceID atIndex:3];
++   /* the shader reads neither without a previous frame or a HUD; any texture does */
++   [args setTexture:(s->prev ? s->prev : scene).gpuResourceID atIndex:4];
++   [args setTexture:(ui ? ui : scene).gpuResourceID atIndex:5];
++   [args setAddress:s->guard_params.gpuAddress + slot * MTL_FRAMEGEN_GUARD_SLOT atIndex:0];
++   [enc setComputePipelineState:s->guard];
++   [enc setArgumentTable:args];
++   [enc dispatchThreads:MTLSizeMake(target.width, target.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++}
++
++#define MTL_FRAMEGEN_DUMP_DIR "/tmp/hbfg"
++#define MTL_FRAMEGEN_DUMP_MAX 7
++
++struct mtl_framegen_dump {
++   uint32_t count;
++   const char *name[MTL_FRAMEGEN_DUMP_MAX];
++   id<MTLTexture> texture[MTL_FRAMEGEN_DUMP_MAX];
++   id<MTLBuffer> buffer[MTL_FRAMEGEN_DUMP_MAX];
++   MTLBlitOption option[MTL_FRAMEGEN_DUMP_MAX];
++   uint32_t bpp[MTL_FRAMEGEN_DUMP_MAX];
++};
++
++static uint32_t
++mtl_framegen_dump_bpp(MTLPixelFormat f, MTLBlitOption *option)
++{
++   *option = MTLBlitOptionNone;
++   switch (f) {
++   case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
++   case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
++   case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm:
++   case MTLPixelFormatRG16Float: case MTLPixelFormatR32Float: case MTLPixelFormatDepth32Float:
++      return 4;
++   case MTLPixelFormatDepth32Float_Stencil8:
++      *option = MTLBlitOptionDepthFromDepthStencil;
++      return 4;
++   case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float:
++      return 8;
++   default:
++      return 0;
++   }
++}
++
++static void
++mtl_framegen_dump_add(struct mtl_framegen_state *s, id<MTLDevice> dev, struct mtl_framegen_dump *d,
++                      const char *name, id<MTLTexture> t)
++{
++   MTLBlitOption option;
++   const uint32_t bpp = t ? mtl_framegen_dump_bpp(t.pixelFormat, &option) : 0;
++   if (!bpp || d->count == MTL_FRAMEGEN_DUMP_MAX)
++      return;
++   id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)t.width * t.height * bpp
++                                      options:MTLResourceStorageModeShared];
++   if (!b)
++      return;
++   [s->residency addAllocation:b];
++   const uint32_t i = d->count++;
++   d->name[i] = name;
++   d->texture[i] = t;
++   d->buffer[i] = b;
++   d->option[i] = option;
++   d->bpp[i] = bpp;
++}
++
++static void
++mtl_framegen_dump_encode(struct mtl_framegen_dump *d, id<MTL4ComputeCommandEncoder> enc)
++   API_AVAILABLE(macos(27.0))
++{
++   for (uint32_t i = 0; i < d->count; i++) {
++      id<MTLTexture> t = d->texture[i];
++      [enc copyFromTexture:t
++               sourceSlice:0
++               sourceLevel:0
++              sourceOrigin:MTLOriginMake(0, 0, 0)
++                sourceSize:MTLSizeMake(t.width, t.height, 1)
++                  toBuffer:d->buffer[i]
++         destinationOffset:0
++    destinationBytesPerRow:t.width * d->bpp[i]
++  destinationBytesPerImage:t.width * t.height * d->bpp[i]
++                   options:d->option[i]];
++   }
++}
++
++static void
++mtl_framegen_dump_write(struct mtl_framegen_state *s, struct mtl_framegen_dump *d,
++                        const struct mtl_framegen_frame *frame, bool split, bool apart)
++{
++   char path[256];
++   for (uint32_t i = 0; i < d->count; i++) {
++      id<MTLTexture> t = d->texture[i];
++      snprintf(path, sizeof(path), MTL_FRAMEGEN_DUMP_DIR "/f%u-%s-fmt%lu-%lux%lu.raw", s->dump_serial,
++               d->name[i], (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height);
++      FILE *f = fopen(path, "wb");
++      if (f) {
++         fwrite(d->buffer[i].contents, 1, d->buffer[i].length, f);
++         fclose(f);
++      }
++      [s->residency removeAllocation:d->buffer[i]];
++      [d->buffer[i] release];
++   }
++   [s->residency commit];
++   snprintf(path, sizeof(path), MTL_FRAMEGEN_DUMP_DIR "/f%u-params.txt", s->dump_serial);
++   FILE *f = fopen(path, "w");
++   if (f) {
++      fprintf(f, "content %u %u\njitter %f %f\nmotion_scale %f %f\nnear %f far %f fov_y %f\ndelta_time %f\n"
++                 "depth_reversed %d reset %d split %d hud_apart %d\n",
++              frame->content_width, frame->content_height, frame->jitter_x, frame->jitter_y,
++              frame->motion_scale_x, frame->motion_scale_y, frame->near_plane, frame->far_plane,
++              frame->fov_y_degrees, frame->delta_time, frame->depth_reversed, frame->reset, split, apart);
++      fclose(f);
++   }
++   fprintf(stderr, "kk: frame generation: dumped frame %u to " MTL_FRAMEGEN_DUMP_DIR "\n", s->dump_serial);
++}
++
++bool
++mtl_framegen_present(mtl_framegen *framegen, mtl_device *device,
++                     mtl_compiler *compiler, mtl_command_queue *queue,
++                     void *next_drawable,
++                     const struct mtl_framegen_frame *frame)
++{
++   struct mtl_framegen_state *s = framegen;
++   if (!s || s->failed)
++      return false;
++
++   @autoreleasepool {
++      if (@available(macOS 27.0, *)) {
++         id<MTLDevice> dev = (id<MTLDevice>)device;
++         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++         id<CAMetalDrawable> next = (id<CAMetalDrawable>)next_drawable;
++         id<MTLTexture> color = (id<MTLTexture>)frame->color;
++         id<MTLTexture> depth = (id<MTLTexture>)frame->depth;
++         id<MTLTexture> motion = (id<MTLTexture>)frame->motion;
++         CAMetalLayer *layer = next.layer;
++
++         if (!layer || !color || !depth || !motion)
++            return false;
++         if (color.width != next.texture.width ||
++             color.height != next.texture.height ||
++             depth.width != motion.width || depth.height != motion.height) {
++            mtl_framegen_log(s, 1u << 0, "the frame and the drawable, or depth and motion, differ in size");
++            s->needs_reset = true;
++            return false;
++         }
++
++         if (!mtl_framegen_prepare(s, dev, (id<MTL4Compiler>)compiler, q, color,
++                                   depth, motion, next.texture)) {
++            mtl_framegen_log(s, 1u << 1, "MetalFX made no frame interpolator for these textures; turned off");
++            s->failed = true;
++            return false;
++         }
++
++         id<MTL4FXFrameInterpolator> interp = s->interpolator;
++         if ((color.usage & interp.colorTextureUsage) != interp.colorTextureUsage ||
++             (depth.usage & interp.depthTextureUsage) != interp.depthTextureUsage ||
++             (motion.usage & interp.motionTextureUsage) != interp.motionTextureUsage) {
++            fprintf(stderr, "kk: frame generation: input usages color %#lx depth %#lx motion %#lx lack what MetalFX asks; turned off\n",
++                    (unsigned long)color.usage, (unsigned long)depth.usage, (unsigned long)motion.usage);
++            s->failed = true;
++            return false;
++         }
++
++         /* The extra drawable. With every drawable of the layer in use this waits (up to a second). */
++         id<CAMetalDrawable> extra = [layer nextDrawable];
++         if (!extra) {
++            mtl_framegen_log(s, 1u << 2, "the layer had no drawable to spare");
++            s->needs_reset = true;
++            return false;
++         }
++         id<MTLTexture> target = extra.texture;
++         const MTLTextureUsage out_usage = interp.outputTextureUsage;
++         /* The motion guard writes the drawable from the interpolator's output in a texture of its own */
++         const bool guard = (target.usage & MTLTextureUsageShaderWrite) && !target.framebufferOnly &&
++                            (color.usage & MTLTextureUsageShaderRead) &&
++                            (motion.usage & MTLTextureUsageShaderRead) &&
++                            mtl_framegen_guard_prepare(s, dev, (id<MTL4Compiler>)compiler);
++         const bool direct = !guard && (target.usage & out_usage) == out_usage;
++         if (!direct) {
++            if (target.framebufferOnly) {
++               mtl_framegen_log(s, 1u << 3, "the drawable is framebuffer-only and cannot take the interpolator's output; turned off");
++               s->failed = true;
++               return false;
++            }
++            if (s->output && (s->output.width != target.width || s->output.height != target.height ||
++                              s->output.pixelFormat != target.pixelFormat))
++               mtl_framegen_drop_texture(s, &s->output);
++            if (!s->output) {
++               MTLTextureDescriptor *td =
++                  [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
++                                                                     width:target.width
++                                                                    height:target.height
++                                                                 mipmapped:NO];
++               td.usage = out_usage | MTLTextureUsageShaderRead;
++               td.storageMode = MTLStorageModePrivate;
++               s->output = [dev newTextureWithDescriptor:td];
++               if (!s->output) {
++                  s->failed = true;
++                  return false;
++               }
++               [s->residency addAllocation:s->output];
++               [s->residency commit];
++               [s->residency requestResidency];
++            }
++         }
++
++         const uint32_t slot = s->next_allocator++ % MTL_FRAMEGEN_ALLOCATORS;
++         id<MTL4CommandAllocator> allocator = s->allocators[slot];
++         [allocator reset];
++         id<MTL4CommandBuffer> cb = s->command_buffer;
++         [cb beginCommandBufferWithAllocator:allocator];
++
++         /* Everything committed to the queue before: the frame, its depth and its motion vectors */
++         id<MTL4ComputeCommandEncoder> before = [cb computeCommandEncoder];
++         [before barrierAfterQueueStages:MTLStageAll
++                            beforeStages:MTLStageAll
++                       visibilityOptions:MTL4VisibilityOptionDevice];
++         /* The scene and the HUD apart. Without a HUD-less frame of the same size (a menu, another game, the
++          * copy missing), the whole frame is the scene and the HUD is empty. */
++         id<MTLTexture> hudless = (id<MTLTexture>)frame->hudless;
++         id<MTLTexture> final = (id<MTLTexture>)frame->final;
++         const bool apart = hudless && final &&
++                            hudless.width == color.width && hudless.height == color.height &&
++                            final.width == color.width && final.height == color.height;
++         if (hudless && !apart)
++            mtl_framegen_log(s, 1u << 4, "the HUD-less frame and the shown one differ in size; the HUD moves with the scene");
++         const bool split = mtl_framegen_split(s, dev, (id<MTL4Compiler>)compiler, before, slot,
++                                               apart ? hudless : color, apart ? final : color,
++                                               color);
++         if (split) {
++            /* The interpolator's passes, encoded next, after the split */
++            [before barrierAfterStages:MTLStageDispatch
++                     beforeQueueStages:MTLStageAll
++                     visibilityOptions:MTL4VisibilityOptionDevice];
++            if (apart && !(s->logged & (1u << 5))) {
++               s->logged |= 1u << 5;
++               fprintf(stderr, "kk: frame generation: the HUD goes apart (HUD-less format %lu, final %lu, shown %lu)\n",
++                       (unsigned long)hudless.pixelFormat, (unsigned long)final.pixelFormat,
++                       (unsigned long)color.pixelFormat);
++            }
++         }
++         [before endEncoding];
++
++         interp.colorTexture = split ? s->scene : color;
++         interp.prevColorTexture = nil;
++         interp.depthTexture = depth;
++         interp.motionTexture = motion;
++         interp.uiTexture = split ? s->ui : nil;
++         interp.uiTextureComposited = NO;
++         interp.outputTexture = direct ? target : s->output;
++         if (frame->content_width && frame->content_height &&
++             frame->content_width <= depth.width &&
++             frame->content_height <= depth.height) {
++            interp.contentWidth = frame->content_width;
++            interp.contentHeight = frame->content_height;
++         }
++         interp.motionVectorScaleX = frame->motion_scale_x;
++         interp.motionVectorScaleY = frame->motion_scale_y;
++         interp.jitterOffsetX = frame->jitter_x;
++         interp.jitterOffsetY = frame->jitter_y;
++         interp.deltaTime = frame->delta_time;
++         interp.nearPlane = frame->near_plane;
++         interp.farPlane = frame->far_plane;
++         interp.fieldOfView = frame->fov_y_degrees;
++         interp.aspectRatio = frame->content_width && frame->content_height
++                                 ? (float)frame->content_width / (float)frame->content_height
++                                 : (float)color.width / (float)color.height;
++         interp.depthReversed = frame->depth_reversed;
++         interp.shouldResetHistory = frame->reset || s->needs_reset;
++         [interp encodeToCommandBuffer:cb];
++
++         struct mtl_framegen_dump dump = {0};
++         if (!s->dump_left && access(MTL_FRAMEGEN_DUMP_DIR "/dump", F_OK) == 0) {
++            /* the file may hold how many consecutive interpolations to write (2 to 32) */
++            unsigned want = 2;
++            FILE *df = fopen(MTL_FRAMEGEN_DUMP_DIR "/dump", "r");
++            if (df) {
++               if (fscanf(df, "%u", &want) != 1 || want < 2 || want > 32)
++                  want = 2;
++               fclose(df);
++            }
++            unlink(MTL_FRAMEGEN_DUMP_DIR "/dump");
++            s->dump_left = want;
++         }
++         if (s->dump_left) {
++            mtl_framegen_dump_add(s, dev, &dump, "shown", color);
++            if (split) {
++               mtl_framegen_dump_add(s, dev, &dump, "scene", s->scene);
++               mtl_framegen_dump_add(s, dev, &dump, "ui", s->ui);
++            }
++            mtl_framegen_dump_add(s, dev, &dump, "depth", depth);
++            mtl_framegen_dump_add(s, dev, &dump, "motion", motion);
++            mtl_framegen_dump_add(s, dev, &dump, "interpolated", direct ? target : s->output);
++            if (guard)
++               mtl_framegen_dump_add(s, dev, &dump, "guarded", target);
++            [s->residency commit];
++            if (!s->dump_event)
++               s->dump_event = [dev newSharedEvent];
++         }
++
++         /* The interpolator's writes before everything later on the queue, and the copy when there is one */
++         id<MTL4ComputeCommandEncoder> after = [cb computeCommandEncoder];
++         [after barrierAfterQueueStages:MTLStageAll
++                           beforeStages:MTLStageAll
++                      visibilityOptions:MTL4VisibilityOptionDevice];
++         if (guard) {
++            /* The previous real frame is only the one before this one when nothing was reset in between */
++            if (frame->reset || s->needs_reset)
++               s->prev_valid = false;
++            /* The real frame from the split's copies, not from the game's image: the game may already draw
++             * into it when this runs */
++            mtl_framegen_guard_encode(s, after, slot, s->output, split ? s->scene : color, split ? s->ui : nil,
++                                      motion, target, frame);
++            if (s->dark_mv > 0.0f) {
++               if (s->prev && (s->prev.width != color.width || s->prev.height != color.height ||
++                               s->prev.pixelFormat != color.pixelFormat)) {
++                  mtl_framegen_drop_texture(s, &s->prev);
++                  s->prev_valid = false;
++               }
++               if (!s->prev) {
++                  MTLTextureDescriptor *td =
++                     [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat
++                                                                        width:color.width
++                                                                       height:color.height
++                                                                    mipmapped:NO];
++                  td.usage = MTLTextureUsageShaderRead;
++                  td.storageMode = MTLStorageModePrivate;
++                  s->prev = [dev newTextureWithDescriptor:td];
++                  if (s->prev) {
++                     [s->residency addAllocation:s->prev];
++                     [s->residency commit];
++                     [s->residency requestResidency];
++                  }
++                  s->prev_valid = false;
++               }
++               if (s->prev) {
++                  /* The guard pass read the previous frame; this frame takes its place */
++                  [after barrierAfterEncoderStages:MTLStageDispatch
++                               beforeEncoderStages:MTLStageBlit
++                                 visibilityOptions:MTL4VisibilityOptionDevice];
++                  [after copyFromTexture:(split ? s->scene : color) toTexture:s->prev];
++                  s->prev_valid = true;
++               }
++            }
++         } else if (!direct) {
++            [after copyFromTexture:s->output
++                       sourceSlice:0
++                       sourceLevel:0
++                      sourceOrigin:MTLOriginMake(0, 0, 0)
++                        sourceSize:MTLSizeMake(target.width, target.height, 1)
++                         toTexture:target
++                  destinationSlice:0
++                  destinationLevel:0
++                 destinationOrigin:MTLOriginMake(0, 0, 0)];
++         }
++         /* Read back on the CPU once the queue has signaled the event after this command buffer */
++         if (dump.count) {
++            [after barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit
++                         beforeEncoderStages:MTLStageBlit
++                           visibilityOptions:MTL4VisibilityOptionDevice];
++            mtl_framegen_dump_encode(&dump, after);
++         }
++         [after barrierAfterStages:MTLStageAll
++                 beforeQueueStages:MTLStageAll
++                 visibilityOptions:MTL4VisibilityOptionDevice];
++         [after endEncoding];
++         [cb endCommandBuffer];
++
++         /* The first frame after a reset has no previous frame to interpolate from: it is encoded so the
++          * interpolator has its history, and not shown. */
++         const bool show = !(frame->reset || s->needs_reset);
++         s->needs_reset = false;
++
++         if (show)
++            [q waitForDrawable:extra];
++         [q commit:&cb count:1];
++         if (dump.count) {
++            [q signalEvent:s->dump_event value:++s->dump_value];
++            if ([s->dump_event waitUntilSignaledValue:s->dump_value timeoutMS:3000])
++               mtl_framegen_dump_write(s, &dump, frame, split, apart);
++            s->dump_serial++;
++            s->dump_left--;
++         }
++         if (show) {
++            [q signalDrawable:extra];
++            [extra present];
++         }
++
++         if (s->frames++ == 0)
++            fprintf(stderr, "kk: frame generation: first frame encoded (%s into the drawable)\n",
++                    direct ? "straight" : guard ? "through the motion guard" : "through a copy");
++         return show;
++      }
++      return false;
++   }
++}
++
++/* --------------------------------------------------------------------------------------------------------------
++ * The application's own frame generation (fh6-compat's NGX core under NVIDIA Streamline's DLSS Frame Generation):
++ * the application hands the frame without its HUD, its HUD with alpha, depth, motion vectors and its camera matrices,
++ * and an output image; the interpolator runs in the driver's own command buffer, where the application recorded the
++ * request, and its history is the previous request's color. */
++
++/* The interpolator's size, in percent of the output: fg_scale=NN in $WINEPREFIX/drive_c/hb-ngx/options.txt (read
++ * again when it changes, checked once a second), else HB_KK_FG_SCALE, else 100. MetalFX's interpolator costs about
++ * its output's pixel count (M5, 1707x1108 depth and motion: 7.2 ms at 2560x1662, 4.3 ms at 1920x1246, 3.7 ms at
++ * 1707x1108). */
++static int
++mtl_framegen_lo_scale(void)
++{
++   static int percent = -1;
++   static double next_check;
++   static struct timespec stamp;
++   static char path[1024];
++   if (percent < 0) {
++      const char *e = getenv("HB_KK_FG_SCALE");
++      percent = e ? atoi(e) : 100;
++      const char *prefix = getenv("WINEPREFIX");
++      if (prefix)
++         snprintf(path, sizeof(path), "%s/drive_c/hb-ngx/options.txt", prefix);
++   }
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   const double t = now.tv_sec + now.tv_nsec * 1e-9;
++   if (path[0] && t >= next_check) {
++      next_check = t + 1.0;
++      struct stat st;
++      if (stat(path, &st) == 0 && (st.st_mtimespec.tv_sec != stamp.tv_sec || st.st_mtimespec.tv_nsec != stamp.tv_nsec)) {
++         stamp = st.st_mtimespec;
++         FILE *f = fopen(path, "r");
++         char line[128];
++         int v;
++         while (f && fgets(line, sizeof(line), f)) {
++            if (sscanf(line, " fg_scale = %d", &v) == 1 && v != percent) {
++               percent = v;
++               fprintf(stderr, "kk: frame interpolation (application): fg_scale %d %%\n", v);
++            }
++         }
++         if (f)
++            fclose(f);
++      }
++   }
++   return percent < 34 ? 34 : percent > 100 ? 100 : percent;
++}
++
++/* hb_lo_down: the frame without HUD at the interpolator's size, four bilinear taps a quarter of a small pixel from
++ * its center (a box over about 2x2 source pixels at 1.5x). hb_lo_up: the interpolated frame back at full size
++ * (Catmull-Rom, 16 taps, exact at equal sizes), then the HUD over it (premultiplied: rgb + (1 - a) * scene). */
++static const char *mtl_framegen_lo_source =
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "struct hb_lo_params { uint has_ui; };\n"
++   "kernel void hb_lo_down(texture2d<float, access::sample> src [[texture(0)]],\n"
++   "                       texture2d<float, access::write> dst [[texture(1)]],\n"
++   "                       uint2 p [[thread_position_in_grid]])\n"
++   "{\n"
++   "   const uint2 size = uint2(dst.get_width(), dst.get_height());\n"
++   "   if (p.x >= size.x || p.y >= size.y)\n"
++   "      return;\n"
++   "   constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);\n"
++   "   const float2 inv = 1.0 / float2(size);\n"
++   "   const float2 c = (float2(p) + 0.5) * inv;\n"
++   "   const float2 o = 0.25 * inv;\n"
++   "   float4 v = src.sample(lin, c + float2(-o.x, -o.y)) + src.sample(lin, c + float2(o.x, -o.y)) +\n"
++   "              src.sample(lin, c + float2(-o.x, o.y)) + src.sample(lin, c + float2(o.x, o.y));\n"
++   "   dst.write(float4(v.rgb * 0.25, 1.0), p);\n"
++   "}\n"
++   "static float4 hb_cr(float t)\n"
++   "{\n"
++   "   const float t2 = t * t, t3 = t2 * t;\n"
++   "   return float4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);\n"
++   "}\n"
++   "kernel void hb_lo_up(texture2d<float, access::read> lo [[texture(0)]],\n"
++   "                     texture2d<float, access::read> ui [[texture(1)]],\n"
++   "                     texture2d<float, access::write> dst [[texture(2)]],\n"
++   "                     constant hb_lo_params &prm [[buffer(0)]],\n"
++   "                     uint2 p [[thread_position_in_grid]])\n"
++   "{\n"
++   "   const uint2 size = uint2(dst.get_width(), dst.get_height());\n"
++   "   if (p.x >= size.x || p.y >= size.y)\n"
++   "      return;\n"
++   "   const int2 lsize = int2(lo.get_width(), lo.get_height());\n"
++   "   const float2 q = (float2(p) + 0.5) * float2(lsize) / float2(size) - 0.5;\n"
++   "   const float2 f = fract(q);\n"
++   "   const int2 b = int2(floor(q)) - 1;\n"
++   "   const float4 wx = hb_cr(f.x), wy = hb_cr(f.y);\n"
++   "   float3 c = 0.0;\n"
++   "   for (int j = 0; j < 4; j++) {\n"
++   "      float3 row = 0.0;\n"
++   "      for (int i = 0; i < 4; i++)\n"
++   "         row += wx[i] * lo.read(uint2(clamp(b + int2(i, j), int2(0), lsize - 1))).rgb;\n"
++   "      c += wy[j] * row;\n"
++   "   }\n"
++   "   c = clamp(c, 0.0, 1.0);\n"
++   "   if (prm.has_ui) {\n"
++   "      const float4 u = ui.read(p);\n"
++   "      c = u.rgb + (1.0 - u.a) * c;\n"
++   "   }\n"
++   "   dst.write(float4(c, 1.0), p);\n"
++   "}\n";
++
++static id<MTLComputePipelineState>
++mtl_framegen_lo_pipeline(id<MTLLibrary> library, id<MTL4Compiler> compiler, NSString *name)
++   API_AVAILABLE(macos(27.0))
++{
++   MTL4LibraryFunctionDescriptor *fn = [[[MTL4LibraryFunctionDescriptor alloc] init] autorelease];
++   fn.name = name;
++   fn.library = library;
++   MTL4ComputePipelineDescriptor *pd = [[[MTL4ComputePipelineDescriptor alloc] init] autorelease];
++   pd.computeFunctionDescriptor = fn;
++   NSError *error = nil;
++   id<MTLComputePipelineState> ps = [compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error];
++   if (!ps)
++      fprintf(stderr, "kk: frame interpolation (application): %s: %s\n", name.UTF8String,
++              error ? error.localizedDescription.UTF8String : "?");
++   return ps;
++}
++
++static bool
++mtl_framegen_lo_init(struct mtl_framegen_state *s, id<MTLDevice> dev, id<MTL4Compiler> compiler)
++   API_AVAILABLE(macos(27.0))
++{
++   if (s->lo_up || s->lo_failed)
++      return !s->lo_failed;
++   NSError *error = nil;
++   id<MTLLibrary> library = [dev newLibraryWithSource:[NSString stringWithUTF8String:mtl_framegen_lo_source]
++                                              options:nil
++                                                error:&error];
++   if (library) {
++      s->lo_down = mtl_framegen_lo_pipeline(library, compiler, @"hb_lo_down");
++      s->lo_up = mtl_framegen_lo_pipeline(library, compiler, @"hb_lo_up");
++      [library release];
++   }
++   MTL4ArgumentTableDescriptor *ad = [[[MTL4ArgumentTableDescriptor alloc] init] autorelease];
++   ad.maxTextureBindCount = 3;
++   ad.maxBufferBindCount = 1;
++   bool ok = s->lo_down && s->lo_up;
++   for (uint32_t i = 0; ok && i < 2 * MTL_FRAMEGEN_LO_TABLES; i++) {
++      s->lo_args[i] = [dev newArgumentTableWithDescriptor:ad error:&error];
++      ok = s->lo_args[i] != nil;
++   }
++   if (ok) {
++      s->lo_params = [dev newBufferWithLength:2 * 256 options:MTLResourceStorageModeShared];
++      ok = s->lo_params != nil;
++      if (ok) {
++         ((uint32_t *)s->lo_params.contents)[0] = 0;
++         ((uint32_t *)((uint8_t *)s->lo_params.contents + 256))[0] = 1;
++         [s->residency addAllocation:s->lo_params];
++         [s->residency commit];
++      }
++   }
++   if (!ok) {
++      fprintf(stderr, "kk: frame interpolation (application): no reduced resolution passes (%s); at full size\n",
++              library ? "pipelines" : (error ? error.localizedDescription.UTF8String : "?"));
++      s->lo_failed = true;
++   }
++   return ok;
++}
++
++static id<MTLTexture>
++mtl_framegen_lo_texture(struct mtl_framegen_state *s, id<MTLDevice> dev, MTLPixelFormat format, NSUInteger w,
++                        NSUInteger h, MTLTextureUsage usage)
++{
++   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                                                 width:w
++                                                                                height:h
++                                                                             mipmapped:NO];
++   td.usage = usage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++   td.storageMode = MTLStorageModePrivate;
++   id<MTLTexture> t = [dev newTextureWithDescriptor:td];
++   if (t)
++      [s->residency addAllocation:t];
++   return t;
++}
++
++static bool
++mtl_framegen_interp_prepare(struct mtl_framegen_state *s, id<MTLDevice> dev, id<MTL4Compiler> compiler,
++                            id<MTL4CommandQueue> queue, id<MTLTexture> color, id<MTLTexture> ui,
++                            id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> out)
++   API_AVAILABLE(macos(27.0))
++{
++   if (!s->residency) {
++      MTLResidencySetDescriptor *set_desc = [[[MTLResidencySetDescriptor alloc] init] autorelease];
++      set_desc.initialCapacity = 4;
++      NSError *error = nil;
++      s->residency = [dev newResidencySetWithDescriptor:set_desc error:&error];
++      if (!s->residency)
++         return false;
++      [queue addResidencySet:s->residency];
++      s->residency_queue = [queue retain];
++   }
++
++   const MTLPixelFormat ui_format = ui ? ui.pixelFormat : color.pixelFormat;
++   int percent = mtl_framegen_lo_scale();
++   if (percent < 100 && ((out.usage & MTLTextureUsageShaderWrite) == 0 || !mtl_framegen_lo_init(s, dev, compiler)))
++      percent = 100;
++   if (s->interpolator && s->color_format == color.pixelFormat && s->depth_format == depth.pixelFormat &&
++       s->motion_format == motion.pixelFormat && s->output_format == out.pixelFormat && s->ui_format == ui_format &&
++       s->input_width == depth.width && s->input_height == depth.height &&
++       s->output_width == color.width && s->output_height == color.height && s->lo_percent == percent)
++      return true;
++
++   mtl_framegen_drop_interpolator(s);
++   s->needs_reset = true;
++   s->lo_percent = percent;
++   if (percent < 100) {
++      /* the interpolator works at the reduced size, without the HUD (laid over afterwards), with our previous color */
++      const NSUInteger lw = MAX((color.width * percent + 50) / 100, 16), lh = MAX((color.height * percent + 50) / 100, 16);
++      MTLFXFrameInterpolatorDescriptor *ld = [[[MTLFXFrameInterpolatorDescriptor alloc] init] autorelease];
++      ld.colorTextureFormat = color.pixelFormat;
++      ld.uiTextureFormat = color.pixelFormat;
++      ld.outputTextureFormat = color.pixelFormat;
++      ld.depthTextureFormat = depth.pixelFormat;
++      ld.motionTextureFormat = motion.pixelFormat;
++      ld.inputWidth = depth.width;
++      ld.inputHeight = depth.height;
++      ld.outputWidth = lw;
++      ld.outputHeight = lh;
++      ld.requiresPrevColorTexture = YES;
++      s->interpolator = [ld newFrameInterpolatorWithDevice:dev compiler:compiler];
++      if (!s->interpolator)
++         return false;
++      s->lo_color = mtl_framegen_lo_texture(s, dev, color.pixelFormat, lw, lh, s->interpolator.colorTextureUsage);
++      s->lo_prev = mtl_framegen_lo_texture(s, dev, color.pixelFormat, lw, lh, s->interpolator.colorTextureUsage);
++      s->lo_out = mtl_framegen_lo_texture(s, dev, color.pixelFormat, lw, lh, s->interpolator.outputTextureUsage);
++      [s->residency commit];
++      [s->residency requestResidency];
++      if (!s->lo_color || !s->lo_prev || !s->lo_out)
++         return false;
++      s->lo_prev_valid = false;
++      s->color_format = color.pixelFormat;
++      s->depth_format = depth.pixelFormat;
++      s->motion_format = motion.pixelFormat;
++      s->output_format = out.pixelFormat;
++      s->ui_format = ui_format;
++      s->input_width = depth.width;
++      s->input_height = depth.height;
++      s->output_width = color.width;
++      s->output_height = color.height;
++      fprintf(stderr, "kk: frame interpolation (application): MetalFX interpolator at %d %%, %lux%lu, brought back to "
++                      "%lux%lu with the HUD laid over it\n",
++              percent, (unsigned long)lw, (unsigned long)lh, (unsigned long)color.width, (unsigned long)color.height);
++      return true;
++   }
++
++   MTLFXFrameInterpolatorDescriptor *desc = [[[MTLFXFrameInterpolatorDescriptor alloc] init] autorelease];
++   desc.colorTextureFormat = color.pixelFormat;
++   desc.uiTextureFormat = ui_format;
++   desc.outputTextureFormat = out.pixelFormat;
++   desc.depthTextureFormat = depth.pixelFormat;
++   desc.motionTextureFormat = motion.pixelFormat;
++   desc.inputWidth = depth.width;
++   desc.inputHeight = depth.height;
++   desc.outputWidth = color.width;
++   desc.outputHeight = color.height;
++   if (s->interp_explicit_prev < 0) {
++      const char *e = getenv("HB_KK_FI_PREV");
++      s->interp_explicit_prev = !(e && e[0] == '0');
++   }
++   desc.requiresPrevColorTexture = s->interp_explicit_prev ? YES : NO;
++   s->interpolator = [desc newFrameInterpolatorWithDevice:dev compiler:compiler];
++   if (!s->interpolator)
++      return false;
++
++   if (s->interp_prev) {
++      [s->residency removeAllocation:s->interp_prev];
++      [s->interp_prev release];
++      s->interp_prev = nil;
++   }
++   s->interp_prev_valid = false;
++   if (s->interp_explicit_prev) {
++      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat
++                                                                                    width:color.width
++                                                                                   height:color.height
++                                                                                mipmapped:NO];
++      td.usage = s->interpolator.colorTextureUsage | MTLTextureUsageShaderRead;
++      td.storageMode = MTLStorageModePrivate;
++      s->interp_prev = [dev newTextureWithDescriptor:td];
++      if (!s->interp_prev)
++         return false;
++      [s->residency addAllocation:s->interp_prev];
++      [s->residency commit];
++      [s->residency requestResidency];
++   }
++
++   s->color_format = color.pixelFormat;
++   s->depth_format = depth.pixelFormat;
++   s->motion_format = motion.pixelFormat;
++   s->output_format = out.pixelFormat;
++   s->ui_format = ui_format;
++   s->input_width = depth.width;
++   s->input_height = depth.height;
++   s->output_width = color.width;
++   s->output_height = color.height;
++   fprintf(stderr,
++           "kk: frame interpolation (application): MetalFX interpolator %lux%lu (depth and motion %lux%lu), formats "
++           "color %lu ui %lu depth %lu motion %lu output %lu; usages needed color %#lx ui %#lx depth %#lx motion %#lx "
++           "output %#lx; have color %#lx ui %#lx depth %#lx motion %#lx output %#lx\n",
++           (unsigned long)color.width, (unsigned long)color.height, (unsigned long)depth.width,
++           (unsigned long)depth.height, (unsigned long)color.pixelFormat, (unsigned long)ui_format,
++           (unsigned long)depth.pixelFormat, (unsigned long)motion.pixelFormat, (unsigned long)out.pixelFormat,
++           (unsigned long)s->interpolator.colorTextureUsage, (unsigned long)s->interpolator.uiTextureUsage,
++           (unsigned long)s->interpolator.depthTextureUsage, (unsigned long)s->interpolator.motionTextureUsage,
++           (unsigned long)s->interpolator.outputTextureUsage, (unsigned long)color.usage,
++           (unsigned long)(ui ? ui.usage : 0), (unsigned long)depth.usage, (unsigned long)motion.usage,
++           (unsigned long)out.usage);
++   return true;
++}
++
++static simd_float4x4
++mtl_framegen_matrix(const float m[16])
++{
++   /* D3D row-major for row vectors is, in memory, the column-major matrix for column vectors that simd holds */
++   simd_float4x4 r;
++   memcpy(&r, m, sizeof(r));
++   return r;
++}
++
++bool
++mtl_framegen_interpolate(mtl_framegen *framegen, mtl_device *device,
++                         mtl_compiler *compiler, mtl_command_queue *queue,
++                         mtl_command_buffer *command_buffer,
++                         const struct mtl_framegen_interp *in)
++{
++   struct mtl_framegen_state *s = framegen;
++   if (!s || s->failed || !in || !command_buffer || !queue)
++      return false;
++
++   @autoreleasepool {
++      if (@available(macOS 27.0, *)) {
++         id<MTLDevice> dev = (id<MTLDevice>)device;
++         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)command_buffer;
++         id<MTLTexture> color = (id<MTLTexture>)in->color, ui = (id<MTLTexture>)in->ui;
++         id<MTLTexture> depth = (id<MTLTexture>)in->depth, motion = (id<MTLTexture>)in->motion;
++         id<MTLTexture> out = (id<MTLTexture>)in->output;
++         if (!color || !depth || !motion || !out)
++            return false;
++         if (color.width != out.width || color.height != out.height || depth.width != motion.width ||
++             depth.height != motion.height || (ui && (ui.width != color.width || ui.height != color.height))) {
++            mtl_framegen_log(s, 1u << 8, "application frame: the color, UI and output, or depth and motion, differ in size");
++            return false;
++         }
++
++         if (!mtl_framegen_interp_prepare(s, dev, (id<MTL4Compiler>)compiler, (id<MTL4CommandQueue>)queue, color, ui,
++                                          depth, motion, out)) {
++            mtl_framegen_log(s, 1u << 9, "application frame: MetalFX made no frame interpolator; turned off");
++            s->failed = true;
++            return false;
++         }
++         id<MTL4FXFrameInterpolator> interp = s->interpolator;
++         if ((color.usage & interp.colorTextureUsage) != interp.colorTextureUsage ||
++             (depth.usage & interp.depthTextureUsage) != interp.depthTextureUsage ||
++             (motion.usage & interp.motionTextureUsage) != interp.motionTextureUsage ||
++             (ui && (ui.usage & interp.uiTextureUsage) != interp.uiTextureUsage)) {
++            mtl_framegen_log(s, 1u << 10, "application frame: an input lacks the usage MetalFX asks; turned off");
++            s->failed = true;
++            return false;
++         }
++
++         if (s->lo_percent < 100) {
++            const uint32_t t = (s->lo_next++ % MTL_FRAMEGEN_LO_TABLES) * 2;
++            id<MTL4ComputeCommandEncoder> down = [cb computeCommandEncoder];
++            [down barrierAfterQueueStages:MTLStageAll
++                             beforeStages:MTLStageAll
++                        visibilityOptions:MTL4VisibilityOptionDevice];
++            id<MTL4ArgumentTable> da = s->lo_args[t];
++            [da setTexture:color.gpuResourceID atIndex:0];
++            [da setTexture:s->lo_color.gpuResourceID atIndex:1];
++            [down setComputePipelineState:s->lo_down];
++            [down setArgumentTable:da];
++            [down dispatchThreads:MTLSizeMake(s->lo_color.width, s->lo_color.height, 1)
++               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++            [down barrierAfterStages:MTLStageAll
++                   beforeQueueStages:MTLStageAll
++                   visibilityOptions:MTL4VisibilityOptionDevice];
++            [down endEncoding];
++
++            const bool lo_reset = in->reset || s->needs_reset || !s->lo_prev_valid;
++            interp.colorTexture = s->lo_color;
++            interp.prevColorTexture = s->lo_prev_valid ? s->lo_prev : s->lo_color;
++            interp.depthTexture = depth;
++            interp.motionTexture = motion;
++            interp.uiTexture = nil;
++            interp.uiTextureComposited = NO;
++            interp.outputTexture = s->lo_out;
++            if (in->content_width && in->content_height && in->content_width <= depth.width &&
++                in->content_height <= depth.height) {
++               interp.contentWidth = in->content_width;
++               interp.contentHeight = in->content_height;
++            }
++            interp.motionVectorScaleX = in->motion_scale_x;
++            interp.motionVectorScaleY = in->motion_scale_y;
++            interp.jitterOffsetX = in->jitter_x;
++            interp.jitterOffsetY = in->jitter_y;
++            interp.deltaTime = in->delta_time;
++            interp.nearPlane = in->near_plane;
++            interp.farPlane = in->far_plane;
++            interp.fieldOfView = in->fov_y_degrees;
++            interp.aspectRatio = in->aspect_ratio;
++            interp.depthReversed = in->depth_reversed;
++            interp.worldToViewMatrix = in->has_matrices ? mtl_framegen_matrix(in->world_to_view) : matrix_identity_float4x4;
++            interp.viewToClipMatrix = in->has_matrices ? mtl_framegen_matrix(in->view_to_clip) : matrix_identity_float4x4;
++            interp.shouldResetHistory = lo_reset;
++            s->needs_reset = false;
++            [interp encodeToCommandBuffer:cb];
++
++            id<MTL4ComputeCommandEncoder> up = [cb computeCommandEncoder];
++            [up barrierAfterQueueStages:MTLStageAll
++                           beforeStages:MTLStageAll
++                      visibilityOptions:MTL4VisibilityOptionDevice];
++            id<MTL4ArgumentTable> ua = s->lo_args[t + 1];
++            [ua setTexture:s->lo_out.gpuResourceID atIndex:0];
++            [ua setTexture:(ui ? ui : s->lo_out).gpuResourceID atIndex:1];
++            [ua setTexture:out.gpuResourceID atIndex:2];
++            [ua setAddress:s->lo_params.gpuAddress + (ui ? 256 : 0) atIndex:0];
++            [up setComputePipelineState:s->lo_up];
++            [up setArgumentTable:ua];
++            [up dispatchThreads:MTLSizeMake(out.width, out.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++            [up barrierAfterStages:MTLStageAll
++                 beforeQueueStages:MTLStageAll
++                 visibilityOptions:MTL4VisibilityOptionDevice];
++            [up endEncoding];
++
++            /* this frame's small color is the next one's previous: swapped, not copied */
++            id<MTLTexture> swap = s->lo_prev;
++            s->lo_prev = s->lo_color;
++            s->lo_color = swap;
++            s->lo_prev_valid = true;
++            if (s->frames++ == 0)
++               fprintf(stderr, "kk: frame interpolation (application): first frame encoded at %d %% (%s UI)\n",
++                       s->lo_percent, ui ? "with" : "without");
++            return true;
++         }
++
++         /* Written straight into the output when it allows, else into a texture of our own, then copied */
++         const MTLTextureUsage out_usage = interp.outputTextureUsage;
++         const bool direct = (out.usage & out_usage) == out_usage;
++         if (!direct) {
++            if (s->output && (s->output.width != out.width || s->output.height != out.height ||
++                              s->output.pixelFormat != out.pixelFormat))
++               mtl_framegen_drop_texture(s, &s->output);
++            if (!s->output) {
++               MTLTextureDescriptor *td =
++                  [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat
++                                                                     width:out.width
++                                                                    height:out.height
++                                                                 mipmapped:NO];
++               td.usage = out_usage | MTLTextureUsageShaderRead;
++               td.storageMode = MTLStorageModePrivate;
++               s->output = [dev newTextureWithDescriptor:td];
++               if (!s->output) {
++                  s->failed = true;
++                  return false;
++               }
++               [s->residency addAllocation:s->output];
++               [s->residency commit];
++               [s->residency requestResidency];
++            }
++         }
++
++         id<MTL4ComputeCommandEncoder> before = [cb computeCommandEncoder];
++         [before barrierAfterQueueStages:MTLStageAll
++                            beforeStages:MTLStageAll
++                       visibilityOptions:MTL4VisibilityOptionDevice];
++         [before endEncoding];
++
++         const bool reset = in->reset || s->needs_reset || (s->interp_prev && !s->interp_prev_valid);
++         interp.colorTexture = color;
++         /* With our own copy: the previous call's color (on a reset, this one's, unused) */
++         interp.prevColorTexture = s->interp_prev ? (s->interp_prev_valid ? s->interp_prev : color) : nil;
++         interp.depthTexture = depth;
++         interp.motionTexture = motion;
++         interp.uiTexture = ui;
++         interp.uiTextureComposited = NO;
++         interp.outputTexture = direct ? out : s->output;
++         if (in->content_width && in->content_height && in->content_width <= depth.width &&
++             in->content_height <= depth.height) {
++            interp.contentWidth = in->content_width;
++            interp.contentHeight = in->content_height;
++         }
++         interp.motionVectorScaleX = in->motion_scale_x;
++         interp.motionVectorScaleY = in->motion_scale_y;
++         interp.jitterOffsetX = in->jitter_x;
++         interp.jitterOffsetY = in->jitter_y;
++         interp.deltaTime = in->delta_time;
++         interp.nearPlane = in->near_plane;
++         interp.farPlane = in->far_plane;
++         interp.fieldOfView = in->fov_y_degrees;
++         interp.aspectRatio = in->aspect_ratio;
++         interp.depthReversed = in->depth_reversed;
++         if (in->has_matrices) {
++            interp.worldToViewMatrix = mtl_framegen_matrix(in->world_to_view);
++            interp.viewToClipMatrix = mtl_framegen_matrix(in->view_to_clip);
++         } else {
++            interp.worldToViewMatrix = matrix_identity_float4x4;
++            interp.viewToClipMatrix = matrix_identity_float4x4;
++         }
++         interp.shouldResetHistory = reset;
++         s->needs_reset = false;
++         [interp encodeToCommandBuffer:cb];
++
++         id<MTL4ComputeCommandEncoder> after = [cb computeCommandEncoder];
++         [after barrierAfterQueueStages:MTLStageAll
++                           beforeStages:MTLStageAll
++                      visibilityOptions:MTL4VisibilityOptionDevice];
++         if (s->interp_prev) {
++            /* This color becomes the next call's previous one, after the interpolator has read the old copy */
++            [after copyFromTexture:color toTexture:s->interp_prev];
++            s->interp_prev_valid = true;
++         }
++         if (!direct) {
++            [after copyFromTexture:s->output
++                       sourceSlice:0
++                       sourceLevel:0
++                      sourceOrigin:MTLOriginMake(0, 0, 0)
++                        sourceSize:MTLSizeMake(out.width, out.height, 1)
++                         toTexture:out
++                  destinationSlice:0
++                  destinationLevel:0
++                 destinationOrigin:MTLOriginMake(0, 0, 0)];
++         }
++         [after barrierAfterStages:MTLStageAll
++                 beforeQueueStages:MTLStageAll
++                 visibilityOptions:MTL4VisibilityOptionDevice];
++         [after endEncoding];
++
++         if (s->frames++ == 0)
++            fprintf(stderr, "kk: frame interpolation (application): first frame encoded (%s, previous color %s, %s UI, %s matrices, "
++                            "fov %.1f aspect %.3f near %g far %g motion scale %.1f %.1f jitter %.3f %.3f)\n",
++                    direct ? "straight into the output" : "through a copy",
++                    s->interp_prev ? "ours" : "kept by MetalFX", ui ? "with" : "without",
++                    in->has_matrices ? "with" : "without", in->fov_y_degrees, in->aspect_ratio, in->near_plane,
++                    in->far_plane, in->motion_scale_x, in->motion_scale_y, in->jitter_x, in->jitter_y);
++         return true;
++      }
++      return false;
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_framegen.c b/src/kosmickrisp/bridge/stubs/mtl_framegen.c
+new file mode 100644
+index 0000000..7443a62
+--- /dev/null
++++ b/src/kosmickrisp/bridge/stubs/mtl_framegen.c
+@@ -0,0 +1,53 @@
++/*
++ * Copyright 2026 fh6-compat
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_framegen.h"
++
++#include <stddef.h>
++
++bool
++mtl_framegen_supported(mtl_device *device)
++{
++   return false;
++}
++
++bool
++mtl_framegen_snapshot(mtl_framegen *framegen, mtl_device *device,
++                      mtl_command_queue *queue,
++                      mtl_command_buffer *command_buffer,
++                      mtl_texture *depth, mtl_texture *motion,
++                      mtl_texture **depth_copy, mtl_texture **motion_copy)
++{
++   return false;
++}
++
++mtl_framegen *
++mtl_new_framegen(void)
++{
++   return NULL;
++}
++
++void
++mtl_framegen_destroy(mtl_framegen *framegen, mtl_command_queue *queue)
++{
++}
++
++bool
++mtl_framegen_present(mtl_framegen *framegen, mtl_device *device,
++                     mtl_compiler *compiler, mtl_command_queue *queue,
++                     void *next_drawable,
++                     const struct mtl_framegen_frame *frame)
++{
++   return false;
++}
++
++bool
++mtl_framegen_interpolate(mtl_framegen *framegen, mtl_device *device,
++                         mtl_compiler *compiler, mtl_command_queue *queue,
++                         mtl_command_buffer *command_buffer,
++                         const struct mtl_framegen_interp *in)
++{
++   return false;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 6fea5bd..33ce5ea 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -110,6 +110,8 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    if (cmd->drawable)
+       mtl_release(cmd->drawable);
++   if (cmd->hb_present_src)
++      mtl_release(cmd->hb_present_src);
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f8f9105..8f1edb2 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -311,6 +311,8 @@ struct kk_cmd_buffer {
+    struct util_dynarray post_render_writes;
+ 
+    void *drawable;
++   /* The image the drawable's blit reads: the finished frame (frame generation) */
++   void *hb_present_src;
+    mtl_argument_table *argument_table;
+ 
+    struct {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+index 51ff1be..01c3052 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -243,6 +243,15 @@ kk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+    VkBlitImageInfo2 blit = *pBlitImageInfo;
+ 
+    kk_cb_record_op(&cmd->record, KK_CB_OP_BLIT_IMAGE);
++   for (const VkBaseInStructure *ext = pBlitImageInfo->pNext; ext;
++        ext = ext->pNext) {
++      if (ext->sType == VK_STRUCTURE_TYPE_HB_HUDLESS_INFO) {
++         /* Only names a texture; a replay has nothing to redo */
++         if (!cmd->replay)
++            kk_hb_hudless(cmd, pBlitImageInfo, (const VkHbHudlessInfo *)ext);
++         return;
++      }
++   }
+    if (cmd->replay) {
+       blit.pNext = NULL;
+    } else {
+@@ -252,6 +261,10 @@ kk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+              kk_hb_upscale(cmd, pBlitImageInfo,
+                            (const VkHbTemporalUpscaleInfo *)ext))
+             return;
++         if (ext->sType == VK_STRUCTURE_TYPE_HB_FRAME_INTERPOLATE_INFO &&
++             kk_hb_interpolate(cmd, pBlitImageInfo,
++                               (const VkHbFrameInterpolateInfo *)ext))
++            return;
+       }
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 79e9530..204b85d 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -124,6 +124,8 @@ struct kk_device {
+       bool logged_content_range;
+       struct kk_hb_upscaler slots[KK_HB_UPSCALERS];
+    } hb_upscale;
++   /* Under hb_upscale.lock */
++   struct kk_hb_framegen hb_framegen;
+ 
+    /* os_time_get_nano() at creation (command queue error diagnostics) */
+    int64_t created_ns;
+diff --git a/src/kosmickrisp/vulkan/kk_hb_upscale.c b/src/kosmickrisp/vulkan/kk_hb_upscale.c
+index c07af8e..5decb2c 100644
+--- a/src/kosmickrisp/vulkan/kk_hb_upscale.c
++++ b/src/kosmickrisp/vulkan/kk_hb_upscale.c
+@@ -10,12 +10,22 @@
+ #include "kk_image.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_framegen.h"
+ #include "kosmickrisp/bridge/mtl_upscaler.h"
+ 
+ #include "util/log.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ 
++#include <inttypes.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* src/vulkan/wsi/wsi_common_metal_layer.m: the next drawable presented stays back until the one before it
++ * has been on screen this long */
++void wsi_metal_layer_hb_hold_next(double seconds);
++
+ #define KK_HB_UPSCALER_IDLE_NS (30 * ONE_SECOND_IN_NS)
+ 
+ static mtl_texture *
+@@ -25,11 +35,56 @@ kk_hb_upscale_texture(VkImage handle)
+    return image ? image->planes[0].mtl_handle : NULL;
+ }
+ 
++static void
++kk_hb_hudless_drop(struct kk_hb_framegen *fg)
++{
++   if (fg->hudless)
++      mtl_release(fg->hudless);
++   if (fg->hudless_final)
++      mtl_release(fg->hudless_final);
++   if (fg->hudless_target)
++      mtl_release(fg->hudless_target);
++   fg->hudless = fg->hudless_final = fg->hudless_target = NULL;
++}
++
++void
++kk_hb_hudless(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
++              const VkHbHudlessInfo *info)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_hb_framegen *fg = &dev->hb_framegen;
++   mtl_texture *hudless = kk_hb_upscale_texture(blit->srcImage);
++   mtl_texture *final = kk_hb_upscale_texture(info->finalImage);
++   mtl_texture *target = kk_hb_upscale_texture(blit->dstImage);
++
++   if (!fg->enabled || !hudless || !final || !target)
++      return;
++
++   /* Recorded on the thread that then submits it and presents the target: the next frame names its own */
++   simple_mtx_lock(&dev->hb_upscale.lock);
++   kk_hb_hudless_drop(fg);
++   fg->hudless = mtl_retain(hudless);
++   fg->hudless_final = mtl_retain(final);
++   fg->hudless_target = mtl_retain(target);
++   simple_mtx_unlock(&dev->hb_upscale.lock);
++}
++
+ void
+ kk_hb_upscale_init(struct kk_device *dev)
+ {
+    simple_mtx_init(&dev->hb_upscale.lock, mtx_plain);
+    dev->hb_upscale.supported = mtl_upscaler_supported(dev->mtl_handle);
++
++   const char *fg = getenv("HB_KK_FRAMEGEN");
++   if (fg && fg[0] == '1' && dev->hb_upscale.supported) {
++      if (mtl_framegen_supported(dev->mtl_handle)) {
++         dev->hb_framegen.state = mtl_new_framegen();
++         dev->hb_framegen.enabled = dev->hb_framegen.state != NULL;
++      }
++      mesa_logi("kk: frame generation (HB_KK_FRAMEGEN): %s",
++                dev->hb_framegen.enabled ? "on, MetalFX frame interpolator"
++                                         : "not supported on this device or macOS");
++   }
+ }
+ 
+ void
+@@ -39,6 +94,17 @@ kk_hb_upscale_finish(struct kk_device *dev)
+       if (dev->hb_upscale.slots[i].scaler)
+          mtl_release(dev->hb_upscale.slots[i].scaler);
+    }
++   kk_hb_hudless_drop(&dev->hb_framegen);
++   if (dev->hb_framegen.depth)
++      mtl_release(dev->hb_framegen.depth);
++   if (dev->hb_framegen.motion)
++      mtl_release(dev->hb_framegen.motion);
++   if (dev->hb_framegen.state)
++      mtl_framegen_destroy(dev->hb_framegen.state,
++                           dev->has_queue ? dev->queue.mtl_handle : NULL);
++   if (dev->hb_framegen.interp_state)
++      mtl_framegen_destroy(dev->hb_framegen.interp_state,
++                           dev->has_queue ? dev->queue.mtl_handle : NULL);
+    simple_mtx_destroy(&dev->hb_upscale.lock);
+ }
+ 
+@@ -195,6 +261,59 @@ kk_hb_upscale(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
+    cs_end(cmd);
+    mtl_upscaler_encode(slot->scaler, cmd->metal.cmd_buf, &upscale);
+    util_dynarray_append(&cmd->hb_upscalers, mtl_retain(slot->scaler));
++
++   if (dev->hb_framegen.enabled) {
++      struct kk_hb_framegen *fg = &dev->hb_framegen;
++      const VkHbFrameInfo *frame_info = NULL;
++      for (const VkBaseInStructure *ext = info->pNext; ext; ext = ext->pNext) {
++         if (ext->sType == VK_STRUCTURE_TYPE_HB_FRAME_INFO)
++            frame_info = (const VkHbFrameInfo *)ext;
++      }
++      if (fg->depth)
++         mtl_release(fg->depth);
++      if (fg->motion)
++         mtl_release(fg->motion);
++      /* Copies, taken now: by the time the frame is interpolated (at present), the game may be rendering the
++       * next frame into its own depth and motion vectors */
++      mtl_texture *depth_copy = NULL, *motion_copy = NULL;
++      if (mtl_framegen_snapshot(fg->state, dev->mtl_handle,
++                                dev->has_queue ? dev->queue.mtl_handle : NULL,
++                                cmd->metal.cmd_buf, upscale.depth, upscale.motion,
++                                &depth_copy, &motion_copy)) {
++         fg->depth = depth_copy;
++         fg->motion = motion_copy;
++      } else {
++         fg->depth = mtl_retain(upscale.depth);
++         fg->motion = mtl_retain(upscale.motion);
++      }
++      fg->content_width = upscale.content_width;
++      fg->content_height = upscale.content_height;
++      /* The interpolator moves the upscaled frame, whose color has no jitter left (HB_KK_FG_JITTER=1 passes the
++       * render jitter anyway). Its motion vectors are in the pixels of the motion texture, the render size's
++       * (measured: a pan of 48 output pixels at 1.5x lands halfway with a scale of 32, overshoots with 48);
++       * HB_KK_FG_MV=output scales them to the output size instead. */
++      static int fg_jitter = -1, fg_mv_render = -1;
++      if (fg_jitter < 0) {
++         const char *j = getenv("HB_KK_FG_JITTER"), *m = getenv("HB_KK_FG_MV");
++         fg_jitter = j && j[0] == '1';
++         fg_mv_render = !(m && !strcmp(m, "output"));
++      }
++      const bool to_output = !upscale.motion_at_output && !fg_mv_render &&
++                             upscale.content_width && upscale.content_height;
++      fg->jitter_x = fg_jitter ? upscale.jitter_x : 0.0f;
++      fg->jitter_y = fg_jitter ? upscale.jitter_y : 0.0f;
++      fg->motion_scale_x = upscale.motion_scale_x *
++         (to_output ? (float)dst->vk.extent.width / (float)upscale.content_width : 1.0f);
++      fg->motion_scale_y = upscale.motion_scale_y *
++         (to_output ? (float)dst->vk.extent.height / (float)upscale.content_height : 1.0f);
++      fg->depth_reversed = upscale.depth_reversed;
++      fg->reset |= upscale.reset || upscale.motion_at_output;
++      fg->near_plane = frame_info ? frame_info->cameraNear : 0.0f;
++      fg->far_plane = frame_info ? frame_info->cameraFar : 0.0f;
++      fg->tan_half_fov_y = frame_info ? frame_info->tanHalfFovY : 0.0f;
++      fg->delta_time = frame_info ? frame_info->deltaTime : 0.0f;
++      fg->serial++;
++   }
+    simple_mtx_unlock(&dev->hb_upscale.lock);
+ 
+    /* An all-stage producer barrier covers the scaler's preceding Metal
+@@ -206,3 +325,204 @@ kk_hb_upscale(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
+    cmd->metal.cmd_buf_used = true;
+    return true;
+ }
++
++/* The application's own frame generation (VkHbFrameInterpolateInfo): MetalFX's frame interpolator, in this command
++ * buffer, from the frame without its HUD (the blit's source) to the frame shown between the previous and this one
++ * (its destination). Frame generation at present stays off while this runs. */
++bool
++kk_hb_interpolate(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
++                  const VkHbFrameInterpolateInfo *info)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_hb_framegen *fg = &dev->hb_framegen;
++
++   if (!dev->hb_upscale.supported || !dev->has_queue)
++      return false;
++
++   struct mtl_framegen_interp in = {
++      .color = kk_hb_upscale_texture(blit->srcImage),
++      .ui = info->ui ? kk_hb_upscale_texture(info->ui) : NULL,
++      .depth = kk_hb_upscale_texture(info->depth),
++      .motion = kk_hb_upscale_texture(info->motion),
++      .output = kk_hb_upscale_texture(blit->dstImage),
++      .content_width = info->contentWidth,
++      .content_height = info->contentHeight,
++      .jitter_x = info->jitterX,
++      .jitter_y = info->jitterY,
++      .motion_scale_x = info->motionScaleX,
++      .motion_scale_y = info->motionScaleY,
++      .near_plane = info->cameraNear,
++      .far_plane = info->cameraFar > info->cameraNear ? info->cameraFar : info->cameraNear * 1.0e6f,
++      .fov_y_degrees = info->fovYDegrees,
++      .aspect_ratio = info->aspectRatio,
++      .delta_time = info->deltaTime,
++      .depth_reversed = info->flags & HB_FRAME_INTERPOLATE_DEPTH_REVERSED_BIT,
++      .reset = info->flags & HB_FRAME_INTERPOLATE_RESET_BIT,
++      .has_matrices = info->flags & HB_FRAME_INTERPOLATE_MATRICES_BIT,
++   };
++   memcpy(in.world_to_view, info->worldToView, sizeof(in.world_to_view));
++   memcpy(in.view_to_clip, info->viewToClip, sizeof(in.view_to_clip));
++   if (!in.color || !in.depth || !in.motion || !in.output)
++      return false;
++
++   /* One interpolator, used by one recording thread at a time */
++   simple_mtx_lock(&dev->hb_upscale.lock);
++   if (!fg->interp_state && mtl_framegen_supported(dev->mtl_handle)) {
++      fg->interp_state = mtl_new_framegen();
++      mesa_logi("kk: frame interpolation for the application (VkHbFrameInterpolateInfo): %s",
++                fg->interp_state ? "MetalFX frame interpolator" : "unavailable");
++   }
++   bool ok = false;
++   if (fg->interp_state) {
++      cs_end(cmd);
++      ok = mtl_framegen_interpolate(fg->interp_state, dev->mtl_handle, dev->mtl_compiler_handle,
++                                    dev->queue.mtl_handle, cmd->metal.cmd_buf, &in);
++   }
++   const int64_t now = os_time_get_nano();
++   if (ok) {
++      fg->interp_last_ns = now;
++      fg->interp_frames++;
++   } else {
++      fg->interp_failed++;
++   }
++   if (now - fg->interp_log_ns >= 10 * ONE_SECOND_IN_NS) {
++      if (fg->interp_log_ns)
++         mesa_logi("kk: frame interpolation for the application: %" PRIu64 " frames, %" PRIu64
++                   " refused in the last 10 s (fov %.1f, aspect %.3f, frame time %.1f ms, %s matrices, %s UI)",
++                   fg->interp_frames, fg->interp_failed, in.fov_y_degrees, in.aspect_ratio, in.delta_time * 1000.0f,
++                   in.has_matrices ? "with" : "without", in.ui ? "with" : "without");
++      fg->interp_frames = fg->interp_failed = 0;
++      fg->interp_log_ns = now;
++   }
++   simple_mtx_unlock(&dev->hb_upscale.lock);
++
++   if (ok)
++      cmd->metal.cmd_buf_used = true;
++   return ok;
++}
++
++/* FSR's tangent is the vertical field of view's, but games pass the horizontal one too. A vertical field of view
++ * over 100 degrees is taken for a horizontal one (HB_KK_FG_FOV=v or h decides instead). */
++static float
++kk_hb_framegen_fov_y(const struct kk_hb_framegen *fg)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *env = getenv("HB_KK_FG_FOV");
++      mode = env && env[0] == 'v' ? 1 : env && env[0] == 'h' ? 2 : 0;
++   }
++   float t = fg->tan_half_fov_y;
++   const float aspect = fg->content_width && fg->content_height
++                           ? (float)fg->content_width / (float)fg->content_height
++                           : 16.0f / 9.0f;
++   const float as_vertical = 2.0f * atanf(t) * (180.0f / (float)M_PI);
++   if (mode == 2 || (mode == 0 && as_vertical > 100.0f))
++      t /= aspect;
++   return 2.0f * atanf(t) * (180.0f / (float)M_PI);
++}
++
++void
++kk_hb_framegen_present(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_queue_device(queue);
++   struct kk_hb_framegen *fg = &dev->hb_framegen;
++
++   if (!fg->enabled || !cmd->drawable || !cmd->hb_present_src)
++      return;
++   /* The application generates frames itself (kk_hb_interpolate) and presents them: nothing to add here */
++   if (fg->interp_last_ns && os_time_get_nano() - fg->interp_last_ns < ONE_SECOND_IN_NS)
++      return;
++
++   /* The state is read under the lock that the recording threads write it under, and the interpolation
++    * runs outside it: taking a drawable can wait for the display. Only this (the submitting) thread uses
++    * the interpolator. */
++   simple_mtx_lock(&dev->hb_upscale.lock);
++   const int64_t now = os_time_get_nano();
++   const double since_last_s = fg->last_present_ns
++                                  ? (double)(now - fg->last_present_ns) / 1e9
++                                  : 0.0;
++   fg->last_present_ns = now;
++
++   /* A frame without a temporal upscale (a menu, a video, a loading screen) has no depth or motion
++    * vectors to interpolate with: it is presented alone, and the history starts over after it. Slow
++    * frames too: half of a long frame time is too far from either frame. */
++   const bool usable = fg->serial != fg->presented_serial && fg->depth &&
++                       fg->motion && fg->near_plane > 0.0f &&
++                       fg->tan_half_fov_y > 0.0f && since_last_s > 0.0 &&
++                       since_last_s < 0.25;
++   struct mtl_framegen_frame frame = {0};
++   /* The HUD-less frame named for this very image, if any */
++   const bool has_hudless = fg->hudless && fg->hudless_target == cmd->hb_present_src;
++   if (usable && has_hudless) {
++      frame.hudless = mtl_retain(fg->hudless);
++      frame.final = mtl_retain(fg->hudless_final);
++      fg->hudless_frames++;
++   } else if (usable) {
++      fg->hudless_missing++;
++   }
++   if (has_hudless)
++      kk_hb_hudless_drop(fg);
++   if (usable) {
++      frame = (struct mtl_framegen_frame){
++         .color = cmd->hb_present_src,
++         .hudless = frame.hudless,
++         .final = frame.final,
++         .depth = mtl_retain(fg->depth),
++         .motion = mtl_retain(fg->motion),
++         .content_width = fg->content_width,
++         .content_height = fg->content_height,
++         .jitter_x = fg->jitter_x,
++         .jitter_y = fg->jitter_y,
++         .motion_scale_x = fg->motion_scale_x,
++         .motion_scale_y = fg->motion_scale_y,
++         .near_plane = fg->near_plane,
++         .far_plane = fg->far_plane > fg->near_plane ? fg->far_plane
++                                                     : fg->near_plane * 1.0e6f,
++         .fov_y_degrees = kk_hb_framegen_fov_y(fg),
++         .delta_time = fg->delta_time > 0.0f ? fg->delta_time : (float)since_last_s,
++         .depth_reversed = fg->depth_reversed,
++         .reset = fg->reset,
++      };
++      fg->reset = false;
++   } else {
++      fg->reset = true;
++   }
++   fg->presented_serial = fg->serial;
++   const float log_near = fg->near_plane, log_far = fg->far_plane,
++               log_fov = fg->tan_half_fov_y > 0.0f ? kk_hb_framegen_fov_y(fg) : 0.0f,
++               log_mvx = fg->motion_scale_x, log_mvy = fg->motion_scale_y;
++   const bool log_reversed = fg->depth_reversed;
++   simple_mtx_unlock(&dev->hb_upscale.lock);
++
++   bool generated = false;
++   if (usable) {
++      generated = mtl_framegen_present(fg->state, dev->mtl_handle,
++                                       dev->mtl_compiler_handle,
++                                       queue->mtl_handle, cmd->drawable, &frame);
++      mtl_release(frame.depth);
++      mtl_release(frame.motion);
++   }
++   if (frame.hudless)
++      mtl_release(frame.hudless);
++   if (frame.final)
++      mtl_release(frame.final);
++
++   if (generated) {
++      /* The interpolated frame goes on screen now and the real one half a frame time later */
++      wsi_metal_layer_hb_hold_next(since_last_s * 0.5);
++      fg->generated++;
++   } else {
++      fg->skipped++;
++   }
++   if (now - fg->last_log_ns >= 10ll * ONE_SECOND_IN_NS) {
++      if (fg->last_log_ns)
++         mesa_logi("kk: frame generation: %" PRIu64 " frames interpolated, %" PRIu64
++                   " presented alone in the last 10 s, %" PRIu64 " with the HUD apart, %" PRIu64
++                   " without (frame time %.1f ms, camera near %.3f far %.1f fov %.1f, motion scale %.1f %.1f, depth %s)",
++                   fg->generated, fg->skipped, fg->hudless_frames, fg->hudless_missing,
++                   since_last_s * 1e3, log_near,
++                   log_far, log_fov, log_mvx, log_mvy, log_reversed ? "reversed" : "forward");
++      fg->generated = fg->skipped = fg->hudless_frames = fg->hudless_missing = 0;
++      fg->last_log_ns = now;
++   }
++}
+diff --git a/src/kosmickrisp/vulkan/kk_hb_upscale.h b/src/kosmickrisp/vulkan/kk_hb_upscale.h
+index b2b8154..f1b02b1 100644
+--- a/src/kosmickrisp/vulkan/kk_hb_upscale.h
++++ b/src/kosmickrisp/vulkan/kk_hb_upscale.h
+@@ -37,8 +37,87 @@ typedef struct VkHbTemporalUpscaleInfo {
+    float preExposure;
+ } VkHbTemporalUpscaleInfo;
+ 
++/* Optional, chained to VkHbTemporalUpscaleInfo: the camera and frame time, for frame generation */
++#define VK_STRUCTURE_TYPE_HB_FRAME_INFO ((VkStructureType)1000999301)
++
++typedef struct VkHbFrameInfo {
++   VkStructureType sType;
++   const void *pNext;
++   float cameraNear;
++   float cameraFar;
++   float tanHalfFovY;
++   float deltaTime;
++} VkHbFrameInfo;
++
++/* vkd3d-proton's HUD-less frame: a vkCmdBlitImage2 with this in its pNext names the copy of the frame before its
++ * HUD (srcImage) for the image the frame is presented from (dstImage). Nothing is blitted. */
++#define VK_STRUCTURE_TYPE_HB_HUDLESS_INFO ((VkStructureType)1000999302)
++
++typedef struct VkHbHudlessInfo {
++   VkStructureType sType;
++   const void *pNext;
++   VkImage finalImage; /* the frame with its HUD, the same size and format as srcImage */
++} VkHbHudlessInfo;
++
+ #define KK_HB_UPSCALERS 8
+ 
++/* HB_KK_FRAMEGEN=1: what the last temporal upscale left for the frame interpolator, and its state */
++/* Frame interpolation asked for by the application's own frame generation (fh6-compat's NGX core, under NVIDIA
++ * Streamline's DLSS Frame Generation): a vkCmdBlitImage2 from the frame without its HUD (srcImage, whole) to the
++ * frame to show between the previous one and it (dstImage, whole), with this in its pNext chain. The driver runs
++ * MetalFX's frame interpolator there, in the command buffer, and blits nothing. Matrices are row-major for row
++ * vectors (D3D's layout). */
++#define VK_STRUCTURE_TYPE_HB_FRAME_INTERPOLATE_INFO ((VkStructureType)1000999303)
++#define HB_FRAME_INTERPOLATE_RESET_BIT          0x1u
++#define HB_FRAME_INTERPOLATE_DEPTH_REVERSED_BIT 0x2u
++#define HB_FRAME_INTERPOLATE_MATRICES_BIT       0x4u /* worldToView and viewToClip are set */
++#define HB_FRAME_INTERPOLATE_UI_STRAIGHT_BIT    0x8u /* the UI's color is not premultiplied by its alpha */
++
++typedef struct VkHbFrameInterpolateInfo {
++   VkStructureType sType;
++   const void *pNext;
++   uint64_t context;
++   uint32_t flags;
++   VkImage depth;   /* required */
++   VkImage motion;  /* required */
++   VkImage ui;      /* optional: the HUD with its alpha */
++   uint32_t contentWidth, contentHeight; /* of depth and motion; 0 = whole */
++   float jitterX, jitterY;               /* render pixels */
++   float motionScaleX, motionScaleY;     /* to render pixels */
++   float cameraNear, cameraFar;
++   float fovYDegrees, aspectRatio;
++   float deltaTime;                      /* seconds between the two real frames */
++   float worldToView[16];
++   float viewToClip[16];
++} VkHbFrameInterpolateInfo;
++
++struct kk_hb_framegen {
++   bool enabled;
++   void *state;
++   /* the application's own frame generation (kk_hb_interpolate); while it runs, frame generation at present is off */
++   void *interp_state;
++   int64_t interp_last_ns;
++   uint64_t interp_frames, interp_failed;
++   int64_t interp_log_ns;
++   void *depth;
++   void *motion;
++   uint32_t content_width;
++   uint32_t content_height;
++   float jitter_x, jitter_y;
++   float motion_scale_x, motion_scale_y;
++   float near_plane, far_plane, tan_half_fov_y, delta_time;
++   bool depth_reversed;
++   bool reset;
++   /* the last HUD-less frame named, for the image it is presented from */
++   void *hudless, *hudless_final, *hudless_target;
++   uint64_t hudless_frames, hudless_missing;
++   uint64_t serial;
++   uint64_t presented_serial;
++   int64_t last_present_ns;
++   uint64_t generated, skipped;
++   int64_t last_log_ns;
++};
++
+ struct kk_hb_upscaler {
+    uint64_t context;
+    int64_t last_use_ns;
+@@ -49,12 +128,20 @@ struct kk_hb_upscaler {
+ 
+ struct kk_cmd_buffer;
+ struct kk_device;
++struct kk_queue;
+ 
+ bool kk_hb_upscale(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
+                    const VkHbTemporalUpscaleInfo *info);
++void kk_hb_hudless(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
++                   const VkHbHudlessInfo *info);
++bool kk_hb_interpolate(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit,
++                       const VkHbFrameInterpolateInfo *info);
+ void kk_hb_upscale_init(struct kk_device *dev);
+ void kk_hb_upscale_finish(struct kk_device *dev);
+ void kk_hb_upscale_trim(struct kk_device *dev);
+ void kk_hb_upscale_release_cmd(struct kk_cmd_buffer *cmd);
++/* Before the command buffer that blits a finished frame to its drawable is committed: an interpolated
++ * frame on a drawable of its own, presented first. */
++void kk_hb_framegen_present(struct kk_queue *queue, struct kk_cmd_buffer *cmd);
+ 
+ #endif
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index 859a666..6868473 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
+ #include "kk_image_layout.h"
+ 
+ #include "kk_debug.h"
+@@ -65,6 +66,16 @@ vk_image_usage_flags_to_mtl_texture_usage(VkImageUsageFlags usage_flags,
+    if (usage_flags & render_attachment)
+       usage |= MTL_TEXTURE_USAGE_RENDER_TARGET;
+ 
++   /* HB_KK_FRAMEGEN=1: the frame interpolator reads the finished frame, a swapchain image the program only
++    * declared as a color attachment (vkd3d-proton: Metal usage 0x6, and MetalFX asks for ShaderRead). */
++   static int hb_framegen = -1;
++   if (hb_framegen < 0) {
++      const char *env = getenv("HB_KK_FRAMEGEN");
++      hb_framegen = env && env[0] == '1';
++   }
++   if (hb_framegen && (usage_flags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
++      usage |= MTL_TEXTURE_USAGE_SHADER_READ;
++
+    if (create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+       usage |= MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index d84a3a0..288a96a 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -581,9 +581,14 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+ 
+       if (cmd_buffer->drawable) {
++         kk_hb_framegen_present(queue, cmd_buffer);
+          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
+                                              cmd_buffer->drawable);
+       }
++      if (cmd_buffer->hb_present_src) {
++         mtl_release(cmd_buffer->hb_present_src);
++         cmd_buffer->hb_present_src = NULL;
++      }
+ 
+       /* Metal's command buffers are one time use, re-record multiple
+        * submissions, and command buffers whose sampler min/max emulation
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 09178da..db8df00 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -83,6 +83,13 @@ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+     * property of the swapchain, so it never changes for a given image. */
+    src->wsi_opaque_alpha = opaque_alpha;
+ 
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
++   if (cmd->hb_present_src)
++      mtl_release(cmd->hb_present_src);
++   cmd->hb_present_src = src->planes[0].mtl_handle
++                            ? mtl_retain(src->planes[0].mtl_handle)
++                            : NULL;
++
+    kk_CmdBlitImage2(vk_cmd, blit_info);
+ }
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 5896d41..ee2c738 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -25,6 +25,39 @@
+    return duration;
+ }
+ 
++/* HB_KK_FRAMEGEN=1 (KosmicKrisp's frame generation): the driver presents an interpolated frame on a
++ * drawable of its own before each real one. That takes a third drawable and drawables a compute copy can
++ * write, and the real frame held back until the interpolated one has had its half of the frame time. */
++static bool
++wsi_metal_layer_hb_framegen(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *env = getenv("HB_KK_FRAMEGEN");
++      enabled = env && env[0] == '1';
++   }
++   return enabled;
++}
++
++static _Atomic(double) wsi_metal_layer_hb_hold;
++
++void wsi_metal_layer_hb_hold_next(double seconds);
++
++void
++wsi_metal_layer_hb_hold_next(double seconds)
++{
++   wsi_metal_layer_hb_hold = seconds > 0.0 && seconds < 0.125 ? seconds : 0.0;
++}
++
++static double
++wsi_metal_layer_take_min_present_duration(void)
++{
++   double min_duration = wsi_metal_layer_min_present_duration();
++   const double hold = wsi_metal_layer_hb_hold;
++   wsi_metal_layer_hb_hold = 0.0;
++   return hold > min_duration ? hold : min_duration;
++}
++
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height)
+@@ -179,9 +212,11 @@
+ 
+       /* So acquire timeout works */
+       metal_layer.allowsNextDrawableTimeout = YES;
+-      metal_layer.framebufferOnly = framebuffer_only;
++      metal_layer.framebufferOnly =
++         framebuffer_only && !wsi_metal_layer_hb_framegen();
+ 
+-      metal_layer.maximumDrawableCount = image_count;
++      metal_layer.maximumDrawableCount =
++         wsi_metal_layer_hb_framegen() ? 3 : image_count;
+       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
+       metal_layer.opaque = enable_opaque;
+       metal_layer.displaySyncEnabled = !enable_immediate;
+@@ -403,7 +438,7 @@
+ {
+    @autoreleasepool {
+       id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
+-      double min_duration = wsi_metal_layer_min_present_duration();
++      double min_duration = wsi_metal_layer_take_min_present_duration();
+       if (min_duration > 0.0)
+          [drawable presentAfterMinimumDuration:min_duration];
+       else
