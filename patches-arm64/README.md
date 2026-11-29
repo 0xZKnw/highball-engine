@@ -49,6 +49,8 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0063` ntdll-NtWriteVirtualMemory-on-the-current-process-writes-directly | WriteProcessMemory into the process's own memory failed (the server's Mach task port write is refused), so in-process hooks such as the Steam overlay's could not install. | the Steam overlay, in-process hookers | macOS | pairs with 0064 |
 | `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
+| `0066` win32u-report-hardware-gpu-scheduling-with-HB_HAGS | NVIDIA Streamline refused DLSS Frame Generation: D3DKMTQueryAdapterInfo had no KMTQAITYPE_WDDM_2_7_CAPS, so hardware GPU scheduling looked off. | Forza Horizon 6 with an NGX provider (fh6-compat) | opt in (`HB_HAGS=1`) | |
+| `0067` server-msync-start-the-page-search-from-zero | wineserver died now and then with "msync: error: mach_vm_map failed with 3": get_shm passed an uninitialized address to mach_vm_map(VM_FLAGS_ANYWHERE), which searches from it. Orphaned clients then spun on server_register_wait and filled the logs. | every msync bottle (5 crashes in a day of Forza Horizon 6) | macOS | fixes 0065 |
 
 ## Details
 
