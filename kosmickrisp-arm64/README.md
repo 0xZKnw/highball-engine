@@ -109,6 +109,10 @@ with two sets of patches, applied in this order:
   - `0021` `HB_KK_MEMLOG` also logs every 15 s the Metal device's allocated size, the command allocators' memory, the
     compressed MSL, frame times (average, 1 % low, spikes with what happened since the last present), GPU busy time
     from commit feedback and a GPU profile by command buffer content.
+  - `0022` frames in flight for a frame limiter: presents submitted and finished on the GPU, in
+    `$WINEPREFIX/drive_c/hb-ngx/kk-frames.bin` when that folder exists (fh6-compat's nvapi Reflex reads it).
+    `HB_KK_FRAMES_FILE=0` off.
+  - `0023` `HB_KK_MEMLOG` counts renderings, render encoders and their restarts by cause, and the GPU time of spikes.
 
 The driver needs macOS 26 for Metal 4. The archive holds the driver in `renderers/kosmickrisp` with its ICD file, and
 the Khronos loader as `lib/libMoltenVK.dylib`, the name Wine's winevulkan opens on this line.
