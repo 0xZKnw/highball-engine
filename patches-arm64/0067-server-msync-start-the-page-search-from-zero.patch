@@ -1,0 +1,22 @@
+server: msync, start the shared memory page search from zero
+
+get_shm() maps each new page of msync's shared memory with mach_vm_map(VM_FLAGS_ANYWHERE) into an uninitialized
+mach_vm_address_t. With VM_FLAGS_ANYWHERE the kernel searches for room from the address passed in, so a stack value
+high in the address space made the search fail now and then with KERN_NO_SPACE ("msync: error: mach_vm_map failed
+with 3: (os/kern) no space available"); the page then stayed unmapped and the server crashed, leaving every client
+spinning on "server_register_wait Failed to send server register wait: 0x10000003". Seen five times in a day of
+Forza Horizon 6 launches on the arm64 line, at random, with the server's memory steady. The address now starts at 0.
+---
+--- a/server/msync.c	2026-11-29 17:53:57
++++ b/server/msync.c	2026-11-29 17:53:57
+@@ -684,7 +684,9 @@
+     if (!shm_addrs[entry])
+     {
+         kern_return_t kr;
+-        mach_vm_address_t address;
++        /* VM_FLAGS_ANYWHERE searches from the address passed in: left uninitialized, a stack value high in the
++         * address space made the search fail now and then (KERN_NO_SPACE) and the server crash */
++        mach_vm_address_t address = 0;
+ 
+         kr = mach_vm_map( mach_task_self(), (mach_vm_address_t *)&address, (mach_vm_size_t)pagesize, 0, VM_FLAGS_ANYWHERE,
+                           MACH_PORT_NULL, 0, FALSE, VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_SHARE );
