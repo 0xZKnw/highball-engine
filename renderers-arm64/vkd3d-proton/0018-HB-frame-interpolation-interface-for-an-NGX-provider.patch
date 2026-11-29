@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fh6-compat <noreply@localhost>
+Date: Sun, 29 Nov 2026 18:21:00 +0100
+Subject: [PATCH] vkd3d: IHbFrameInterpolation, frame generation and upscaling for an NGX provider
+
+A command list answers QueryInterface for IID_IHbFrameInterpolation {4f1d8c2a-7b3e-4e5a-9c61-2a8d5e7f9b10}.
+Its Interpolate(struct hb_d3d12_interpolate) records a vkCmdBlitImage2 from the HUD-less frame to the image to
+fill, chained with VkHbFrameInterpolateInfo (sType 1000999303: depth, motion vectors, UI, content size, jitter,
+motion vector scale, near/far, vertical field of view, aspect, frame time, world-to-view and view-to-clip
+matrices in D3D row-major order, flags RESET / DEPTH_REVERSED / MATRICES / UI_STRAIGHT); KosmicKrisp encodes
+MetalFX's frame interpolator for it. Upscale(struct hb_d3d12_upscale) goes through the temporal upscale of 0014
+(VkHbTemporalUpscaleInfo) with color, output, depth, motion, exposure and reactive textures, content size,
+jitter, motion vector scale, pre-exposure and a per-context history. d3d12_command_list_hb_upscale takes a
+generic pNext for that.
+
+fh6-compat's NGX core uses it: Streamline's DLSS Frame Generation evaluations (Forza Horizon 6 with an NVIDIA
+adapter, nvapi and NGX core of its own) become MetalFX frame interpolation, DLSS Super Resolution evaluations
+become MetalFX temporal upscaling.
+---
+ include/private/vkd3d_hb_upscale.h |  31 +++++++++++++
+ libs/vkd3d/command.c               | 166 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ libs/vkd3d/vkd3d_private.h         |  62 +++++++++++++++++++++++++
+ 3 files changed, 257 insertions(+), 2 deletions(-)
+
+diff --git a/include/private/vkd3d_hb_upscale.h b/include/private/vkd3d_hb_upscale.h
+index 17e0e6ea..55b5d0fb 100644
+--- a/include/private/vkd3d_hb_upscale.h
++++ b/include/private/vkd3d_hb_upscale.h
+@@ -81,4 +81,35 @@ typedef struct VkHbHudlessInfo
+     VkImage finalImage; /* the game's back buffer, HUD included (srcImage is the same frame before its HUD) */
+ } VkHbHudlessInfo;
+ 
++
++/* Frame interpolation asked for by the application's own frame generation (fh6-compat's NGX core, under NVIDIA
++ * Streamline's DLSS Frame Generation, through IHbFrameInterpolation below): a vkCmdBlitImage2 from the frame without
++ * its HUD (srcImage, whole) to the frame shown between the previous one and it (dstImage, whole), with this in its
++ * pNext chain. The driver runs its frame interpolator there and blits nothing. Matrices are row-major for row vectors
++ * (D3D's layout). */
++#define VK_STRUCTURE_TYPE_HB_FRAME_INTERPOLATE_INFO ((VkStructureType)1000999303)
++#define VKD3D_HB_INTERPOLATE_RESET          0x1u
++#define VKD3D_HB_INTERPOLATE_DEPTH_REVERSED 0x2u
++#define VKD3D_HB_INTERPOLATE_MATRICES       0x4u /* worldToView and viewToClip are set */
++#define VKD3D_HB_INTERPOLATE_UI_STRAIGHT    0x8u /* the UI's color is not premultiplied by its alpha */
++
++typedef struct VkHbFrameInterpolateInfo
++{
++    VkStructureType sType;
++    const void *pNext;
++    uint64_t context;
++    uint32_t flags;
++    VkImage depth;   /* required */
++    VkImage motion;  /* required */
++    VkImage ui;      /* optional: the HUD with its alpha */
++    uint32_t contentWidth, contentHeight; /* of depth and motion; 0 = whole */
++    float jitterX, jitterY;               /* render pixels */
++    float motionScaleX, motionScaleY;     /* to render pixels */
++    float cameraNear, cameraFar;
++    float fovYDegrees, aspectRatio;
++    float deltaTime;                      /* seconds between the two real frames */
++    float worldToView[16];
++    float viewToClip[16];
++} VkHbFrameInterpolateInfo;
++
+ #endif /* __VKD3D_HB_UPSCALE_H */
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 3cdd04fc..09344f49 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6565,6 +6565,13 @@ HRESULT STDMETHODCALLTYPE d3d12_command_list_QueryInterface(d3d12_command_list_i
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID(iid, &IID_IHbFrameInterpolation))
++    {
++        ID3D12GraphicsCommandList10_AddRef(&command_list->ID3D12GraphicsCommandList_iface);
++        *object = &command_list->hb_interp_iface;
++        return S_OK;
++    }
++
+     if (IsEqualGUID(iid, &IID_ID3DDestructionNotifier))
+     {
+         ID3DDestructionNotifier_AddRef(&command_list->destruction_notifier.ID3DDestructionNotifier_iface);
+@@ -9246,7 +9253,7 @@ static void d3d12_command_list_check_compute_barrier(struct d3d12_command_list *
+  * everything recorded before it and before everything after it. */
+ static void d3d12_command_list_hb_upscale(struct d3d12_command_list *list, VkImage color, VkImage output,
+         uint32_t content_width, uint32_t content_height, uint32_t output_width, uint32_t output_height,
+-        const VkHbTemporalUpscaleInfo *info)
++        const void *info)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     VkDependencyInfo dependency_info;
+@@ -9301,6 +9308,149 @@ static void d3d12_command_list_hb_upscale(struct d3d12_command_list *list, VkIma
+     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+ }
+ 
++/* Highball: IHbFrameInterpolation (vkd3d_private.h), for fh6-compat's NGX core */
++static inline struct d3d12_command_list *d3d12_command_list_from_hb_interp(hb_frame_interpolation_iface *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d12_command_list, hb_interp_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_command_list_hb_interp_QueryInterface(hb_frame_interpolation_iface *iface,
++        REFIID iid, void **out)
++{
++    struct d3d12_command_list *list = d3d12_command_list_from_hb_interp(iface);
++    return d3d12_command_list_QueryInterface(&list->ID3D12GraphicsCommandList_iface, iid, out);
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_command_list_hb_interp_AddRef(hb_frame_interpolation_iface *iface)
++{
++    struct d3d12_command_list *list = d3d12_command_list_from_hb_interp(iface);
++    return d3d12_command_list_AddRef(&list->ID3D12GraphicsCommandList_iface);
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_command_list_hb_interp_Release(hb_frame_interpolation_iface *iface)
++{
++    struct d3d12_command_list *list = d3d12_command_list_from_hb_interp(iface);
++    return d3d12_command_list_Release(&list->ID3D12GraphicsCommandList_iface);
++}
++
++static VkImage d3d12_command_list_hb_interp_image(ID3D12Resource *iface)
++{
++    struct d3d12_resource *resource;
++
++    if (!iface)
++        return VK_NULL_HANDLE;
++    resource = impl_from_ID3D12Resource(iface);
++    if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
++        return VK_NULL_HANDLE;
++    return resource->res.vk_image;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_command_list_hb_interp_Interpolate(hb_frame_interpolation_iface *iface,
++        const struct hb_d3d12_interpolate *desc)
++{
++    struct d3d12_command_list *list = d3d12_command_list_from_hb_interp(iface);
++    struct d3d12_resource *color, *output;
++    VkHbFrameInterpolateInfo info;
++    static uint32_t logged;
++    VkImage color_image;
++
++    if (!desc || desc->size < sizeof(*desc) || !desc->color || !desc->output || !desc->depth || !desc->motion)
++        return E_INVALIDARG;
++    if (!list->device->hb_upscale_supported)
++        return E_NOTIMPL;
++    if (list->is_inside_render_pass)
++        return E_FAIL;
++
++    color = impl_from_ID3D12Resource(desc->color);
++    output = impl_from_ID3D12Resource(desc->output);
++    memset(&info, 0, sizeof(info));
++    info.sType = VK_STRUCTURE_TYPE_HB_FRAME_INTERPOLATE_INFO;
++    info.context = desc->context ? desc->context : 1;
++    info.flags = desc->flags;
++    info.depth = d3d12_command_list_hb_interp_image(desc->depth);
++    info.motion = d3d12_command_list_hb_interp_image(desc->motion);
++    info.ui = d3d12_command_list_hb_interp_image(desc->ui);
++    info.contentWidth = desc->content_width;
++    info.contentHeight = desc->content_height;
++    info.jitterX = desc->jitter_x;
++    info.jitterY = desc->jitter_y;
++    info.motionScaleX = desc->motion_scale_x;
++    info.motionScaleY = desc->motion_scale_y;
++    info.cameraNear = desc->camera_near;
++    info.cameraFar = desc->camera_far;
++    info.fovYDegrees = desc->fov_y_degrees;
++    info.aspectRatio = desc->aspect_ratio;
++    info.deltaTime = desc->delta_time;
++    memcpy(info.worldToView, desc->world_to_view, sizeof(info.worldToView));
++    memcpy(info.viewToClip, desc->view_to_clip, sizeof(info.viewToClip));
++    color_image = d3d12_command_list_hb_interp_image(desc->color);
++    if (!color_image || !output->res.vk_image || !info.depth || !info.motion)
++        return E_INVALIDARG;
++
++    if (vkd3d_atomic_uint32_increment(&logged, vkd3d_memory_order_relaxed) <= 3)
++        ERR("Highball: frame interpolation for the application, %ux%u (depth and motion %ux%u), flags %#x.\n",
++                (unsigned int)color->desc.Width, color->desc.Height, desc->content_width, desc->content_height,
++                desc->flags);
++
++    d3d12_command_list_hb_upscale(list, color_image, output->res.vk_image,
++            (uint32_t)color->desc.Width, color->desc.Height, (uint32_t)output->desc.Width, output->desc.Height, &info);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_command_list_hb_interp_Upscale(hb_frame_interpolation_iface *iface,
++        const struct hb_d3d12_upscale *desc)
++{
++    struct d3d12_command_list *list = d3d12_command_list_from_hb_interp(iface);
++    struct d3d12_resource *output;
++    VkHbTemporalUpscaleInfo info;
++    static uint32_t logged;
++    VkImage color_image;
++
++    if (!desc || desc->size < sizeof(*desc) || !desc->color || !desc->output || !desc->depth || !desc->motion)
++        return E_INVALIDARG;
++    if (!list->device->hb_upscale_supported)
++        return E_NOTIMPL;
++    if (list->is_inside_render_pass)
++        return E_FAIL;
++
++    output = impl_from_ID3D12Resource(desc->output);
++    color_image = d3d12_command_list_hb_interp_image(desc->color);
++    memset(&info, 0, sizeof(info));
++    info.sType = VK_STRUCTURE_TYPE_HB_TEMPORAL_UPSCALE_INFO;
++    info.context = desc->context ? desc->context : 1;
++    info.flags = desc->flags;
++    info.depth = d3d12_command_list_hb_interp_image(desc->depth);
++    info.motion = d3d12_command_list_hb_interp_image(desc->motion);
++    info.exposure = d3d12_command_list_hb_interp_image(desc->exposure);
++    info.reactive = d3d12_command_list_hb_interp_image(desc->reactive);
++    info.jitterX = desc->jitter_x;
++    info.jitterY = desc->jitter_y;
++    info.motionScaleX = desc->motion_scale_x;
++    info.motionScaleY = desc->motion_scale_y;
++    info.preExposure = desc->pre_exposure > 0.0f ? desc->pre_exposure : 1.0f;
++    if (!color_image || !output->res.vk_image || !info.depth || !info.motion ||
++            !desc->content_width || !desc->content_height)
++        return E_INVALIDARG;
++
++    if (vkd3d_atomic_uint32_increment(&logged, vkd3d_memory_order_relaxed) <= 3)
++        ERR("Highball: temporal upscale for the application, content %ux%u -> %ux%u, flags %#x.\n",
++                desc->content_width, desc->content_height, (unsigned int)output->desc.Width, output->desc.Height,
++                desc->flags);
++
++    d3d12_command_list_hb_upscale(list, color_image, output->res.vk_image, desc->content_width,
++            desc->content_height, (uint32_t)output->desc.Width, output->desc.Height, &info);
++    return S_OK;
++}
++
++static const struct hb_frame_interpolation_vtbl d3d12_command_list_hb_interp_vtbl =
++{
++    d3d12_command_list_hb_interp_QueryInterface,
++    d3d12_command_list_hb_interp_AddRef,
++    d3d12_command_list_hb_interp_Release,
++    d3d12_command_list_hb_interp_Interpolate,
++    d3d12_command_list_hb_interp_Upscale,
++};
++
+ /* Highball (HB_VKD3D_METALFX_FSR): FSR 3.1's upscaler on the driver's temporal upscale. The game records its FSR
+  * passes as usual. prepare_inputs gives the color (t2), depth (t1) and motion vectors (t0) and the constants (b0);
+  * the passes after it are dropped up to accumulate, which becomes the upscale: into its output (u1), or, when the
+@@ -9566,8 +9716,19 @@ static bool hb_fsr_dispatch(struct d3d12_command_list *list)
+     info.context = list->hb_fsr.context;
+     if (f[31] == 0.0f)
+         info.flags |= VKD3D_HB_UPSCALE_RESET;
+-    if (hb_fsr_env_switch("HB_FSR_MFX_DEPTH_REVERSED", true))
++    /* FSR's device-to-view depth term tells the depth direction (see the camera below): over 0.5 for a depth that
++     * grows with distance, 0 or below for an inverted one. HB_FSR_MFX_DEPTH_REVERSED=0 or 1 decides instead. */
++    if (hb_fsr_env_switch("HB_FSR_MFX_DEPTH_REVERSED", f[12] < 0.5f))
+         info.flags |= VKD3D_HB_UPSCALE_DEPTH_REVERSED;
++    {
++        static bool logged_depth;
++        if (!logged_depth)
++        {
++            logged_depth = true;
++            ERR("Highball: FSR deviceToViewDepth %f %f %f %f: depth %s.\n", f[12], f[13], f[14], f[15],
++                    (info.flags & VKD3D_HB_UPSCALE_DEPTH_REVERSED) ? "reversed (1 near, 0 far)" : "not reversed (0 near, 1 far)");
++        }
++    }
+     if (hb_fsr_env_switch("HB_FSR_MFX_AUTO_EXPOSURE", false))
+         info.flags |= VKD3D_HB_UPSCALE_AUTO_EXPOSURE;
+     if (hb_fsr_env_switch("HB_FSR_MFX_HIRES_MV", false))
+@@ -21789,6 +21950,7 @@ static HRESULT d3d12_command_list_init(struct d3d12_command_list *list, struct d
+     list->type = type;
+ 
+     list->ID3D12GraphicsCommandListExt_iface.lpVtbl = &d3d12_command_list_vkd3d_ext_vtbl;
++    list->hb_interp_iface.lpVtbl = &d3d12_command_list_hb_interp_vtbl;
+ 
+     hash_map_init(&list->query_resolve_lut,
+             vkd3d_query_lookup_entry_hash,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 18712ce3..950faece 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3212,10 +3212,72 @@ struct vkd3d_dgc_batch
+     size_t draws_count;
+ };
+ 
++/* Highball: a private interface of command lists for fh6-compat's NGX core (DLSS Frame Generation through NVIDIA
++ * Streamline): one interpolated frame, recorded into the list, through VkHbFrameInterpolateInfo
++ * (vkd3d_hb_upscale.h). {4f1d8c2a-7b3e-4e5a-9c61-2a8d5e7f9b10} */
++static const GUID IID_IHbFrameInterpolation =
++        {0x4f1d8c2a, 0x7b3e, 0x4e5a, {0x9c, 0x61, 0x2a, 0x8d, 0x5e, 0x7f, 0x9b, 0x10}};
++
++struct hb_d3d12_interpolate
++{
++    UINT32 size;          /* sizeof(struct hb_d3d12_interpolate) */
++    UINT32 flags;         /* VKD3D_HB_INTERPOLATE_* */
++    ID3D12Resource *color;  /* the frame without its HUD, output size */
++    ID3D12Resource *ui;     /* optional */
++    ID3D12Resource *depth;
++    ID3D12Resource *motion;
++    ID3D12Resource *output;
++    UINT32 content_width, content_height;
++    float jitter_x, jitter_y;
++    float motion_scale_x, motion_scale_y;
++    float camera_near, camera_far;
++    float fov_y_degrees, aspect_ratio;
++    float delta_time;
++    float world_to_view[16];
++    float view_to_clip[16];
++    UINT64 context;
++};
++
++struct hb_d3d12_upscale
++{
++    UINT32 size;            /* sizeof(struct hb_d3d12_upscale) */
++    UINT32 flags;           /* VKD3D_HB_UPSCALE_* */
++    ID3D12Resource *color;  /* render size; the content from the origin */
++    ID3D12Resource *output; /* whole */
++    ID3D12Resource *depth;
++    ID3D12Resource *motion;
++    ID3D12Resource *exposure; /* optional */
++    ID3D12Resource *reactive; /* optional */
++    UINT32 content_width, content_height;
++    float jitter_x, jitter_y;
++    float motion_scale_x, motion_scale_y;
++    float pre_exposure;
++    UINT64 context;
++};
++
++typedef struct hb_frame_interpolation_iface hb_frame_interpolation_iface;
++struct hb_frame_interpolation_vtbl
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)(hb_frame_interpolation_iface *iface, REFIID iid, void **out);
++    ULONG (STDMETHODCALLTYPE *AddRef)(hb_frame_interpolation_iface *iface);
++    ULONG (STDMETHODCALLTYPE *Release)(hb_frame_interpolation_iface *iface);
++    HRESULT (STDMETHODCALLTYPE *Interpolate)(hb_frame_interpolation_iface *iface,
++            const struct hb_d3d12_interpolate *desc);
++    /* The application's own temporal upscale (DLSS Super Resolution through fh6-compat's NGX core), on the
++     * driver's temporal upscale (VkHbTemporalUpscaleInfo) */
++    HRESULT (STDMETHODCALLTYPE *Upscale)(hb_frame_interpolation_iface *iface,
++            const struct hb_d3d12_upscale *desc);
++};
++struct hb_frame_interpolation_iface
++{
++    const struct hb_frame_interpolation_vtbl *lpVtbl;
++};
++
+ struct d3d12_command_list
+ {
+     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
+     d3d12_command_list_vkd3d_ext_iface ID3D12GraphicsCommandListExt_iface;
++    hb_frame_interpolation_iface hb_interp_iface;
+     LONG refcount;
+ 
+     /* Highball (HB_VKD3D_METALFX_FSR): the compute root CBVs as set, and the FSR 3.1 inputs seen this frame */
