@@ -89,5 +89,26 @@ with two sets of patches, applied in this order:
     1152x744 -> 1728x1117" and, at Retina, 2304x1492 to 3456x2234; full frame, the game's sharpening, HDR, no
     visible artifacts. No Metal validation run or image comparison yet. Builds with the macOS 26.5 and 27.2 SDKs.
 
+  - `0014` `HB_KK_MEMLOG=1` logs the live Metal heap bytes per allocation call site, a table each time the total moves
+    by 512 MiB. `0016` adds counts of programs, shader objects, sparse images and pages and the residency set by kind.
+  - `0015` a command pool keeps 4 free upload BOs instead of 32 (each one its own MTLHeap): Forza Horizon 6 held 5,619
+    of them (702 MiB).
+  - `0017` `HB_KK_FRAMEGEN=1` frame generation on MetalFX's frame interpolator (present-time, HUD kept apart, motion
+    guard), and the application's own frame generation through VkHbFrameInterpolateInfo (vkd3d-proton `0018`, used
+    by an NGX DLSS-G provider). `HB_KK_FG_SCALE` runs it at a reduced size. Meant for real frame rates of 40 and more:
+    at 17-25 it made Forza Horizon 6 feel worse.
+  - `0018` Metal 4 command allocators are reset when their command buffer is reset or freed and shared in one free
+    list (256 kept, `HB_KK_FREE_ALLOCATORS`). A reset never shrinks an allocator; unreset ones grew without bound:
+    Forza Horizon 6 held 7.2 GiB in 1421 of them, about 1.3 GiB after.
+  - `0019` program MSL is kept LZFSE-compressed (libcompression): 1067 MiB of text in 157 MiB in Forza Horizon 6.
+    `HB_KK_MSL_PACK=0` keeps the text.
+  - `0020` `HB_KK_PASS_OVERLAP` (on, `=0` off): encoders end without an all-stage barrier and the next one waits for
+    the queue's earlier work before its fragment stage (compute: all stages), so a render pass's vertex work can
+    overlap earlier passes; vertex work waits too after vertex-side barriers, event waits and at a recording's start.
+    3 % on an M5 microbenchmark.
+  - `0021` `HB_KK_MEMLOG` also logs every 15 s the Metal device's allocated size, the command allocators' memory, the
+    compressed MSL, frame times (average, 1 % low, spikes with what happened since the last present), GPU busy time
+    from commit feedback and a GPU profile by command buffer content.
+
 The driver needs macOS 26 for Metal 4. The archive holds the driver in `renderers/kosmickrisp` with its ICD file, and
 the Khronos loader as `lib/libMoltenVK.dylib`, the name Wine's winevulkan opens on this line.
