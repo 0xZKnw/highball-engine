@@ -1,0 +1,231 @@
+kk: HB_KK_PASS_OVERLAP, let a render encoder's vertex work overlap earlier passes
+
+Every encoder ended with a barrier after all its stages before all later queue stages, so the next render pass
+could not start its vertex work while the previous one was still shading. Encoders now end without it (except a
+render encoder that ran occlusion queries, and HB_KK_ALIAS_BARRIERS=1); the next encoder waits for the queue's
+earlier work instead: a render encoder before its fragment (and tile) stage, a compute encoder before all of its
+stages. The render encoder's vertex stage waits too when the recording starts, after a pipeline barrier whose
+destination stages include vertex-side ones (or none, or all), and after vkCmdWaitEvents2. pre_gfx compute
+passes and the sparse zero-fill wait for everything. Fragment, compute and copy work stay ordered as before.
+
+On by default, HB_KK_PASS_OVERLAP=0 brings the end barrier back. Measured on an M5 with a fragment-heavy and a
+vertex-heavy pass repeated six times: 22.4 -> 21.8 ms of GPU time. Forza Horizon 6 with this and
+HB_KK_NO_SSBO_ROBUST=1: no artifacts seen, GPU time per frame while driving about 35 -> 31 ms (different scenes,
+not a controlled comparison).
+---
+ src/kosmickrisp/bridge/mtl_encoder.h   |  3 +++
+ src/kosmickrisp/bridge/mtl_encoder.m   | 13 +++++++++++++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 64 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h | 11 +++++++++++
+ src/kosmickrisp/vulkan/kk_event.c      |  5 ++++-
+ src/kosmickrisp/vulkan/kk_sparse.c     |  1 +
+ 6 files changed, 95 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+index 3a4c4f3..f321d44 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -18,6 +18,9 @@ void mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+ void mtl_barrier_after_stages_device(void *encoder,
+                                      enum mtl_stages after_stages,
+                                      enum mtl_stages before_queue_stages);
++void mtl_barrier_after_queue_stages_device(void *encoder,
++                                           enum mtl_stages after_queue_stages,
++                                           enum mtl_stages before_stages);
+ void mtl_barrier_after_encoder_stages(void *encoder,
+                                       enum mtl_stages after_stages,
+                                       enum mtl_stages before_queue_stages);
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index 12a3c96..0aa645b 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -70,6 +70,19 @@
+    }
+ }
+ 
++void
++mtl_barrier_after_queue_stages_device(void *encoder,
++                                      enum mtl_stages after_queue_stages,
++                                      enum mtl_stages before_stages)
++{
++   @autoreleasepool {
++      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++      [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
++                      beforeStages:(MTLStages)before_stages
++                 visibilityOptions:MTL4VisibilityOptionDevice];
++   }
++}
++
+ void
+ mtl_update_fence(void *encoder, mtl_fence *fence, enum mtl_stages after_stages)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 1798c5e..be81503 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -274,6 +274,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    }
+ 
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
++   cmd->hb_vertex_wait = true;
+    cmd->one_time_submit =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    cmd->replay = false;
+@@ -324,6 +325,61 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+       mtl_encoder_push_debug_group(encoder, label->pLabelName);
+ }
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(hb_pass_overlap, "HB_KK_PASS_OVERLAP", true)
++
++bool
++kk_hb_pass_overlap(void)
++{
++   return debug_get_option_hb_pass_overlap();
++}
++
++/* Vulkan stages that run in or before Metal's vertex stage of a render
++ * encoder, or that cover everything */
++#define KK_HB_VERTEX_SIDE_STAGES                                               \
++   (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |  \
++    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |   \
++    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
++    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
++    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
++    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
++    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
++    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |                        \
++    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | \
++    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |                           \
++    VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |                        \
++    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT)
++
++void
++kk_hb_vertex_wait_from_dependency(struct kk_cmd_buffer *cmd,
++                                  const VkDependencyInfo *dep)
++{
++   VkPipelineStageFlags2 dst = 0;
++   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++)
++      dst |= dep->pMemoryBarriers[i].dstStageMask;
++   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++)
++      dst |= dep->pBufferMemoryBarriers[i].dstStageMask;
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++)
++      dst |= dep->pImageMemoryBarriers[i].dstStageMask;
++   /* No stage given: nothing to wait for, except a legacy NONE meaning all */
++   if (dst == 0 || (dst & KK_HB_VERTEX_SIDE_STAGES))
++      cmd->hb_vertex_wait = true;
++}
++
++/* The start of an encoder of the recording: what earlier queue work it waits
++ * for when encoders don't end with an all-stage barrier (HB_KK_PASS_OVERLAP). */
++static void
++kk_encoder_hb_queue_wait(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
++                         bool render)
++{
++   if (!kk_hb_pass_overlap())
++      return;
++   enum mtl_stages before = MTL_STAGE_ALL;
++   if (render && !cmd->hb_vertex_wait)
++      before = MTL_STAGE_FRAGMENT | MTL_STAGE_TILE;
++   mtl_barrier_after_queue_stages_device(encoder, MTL_STAGE_ALL, before);
++   cmd->hb_vertex_wait = false;
++}
++
+ /* vkQueueBindSparse updates mappings on the Metal queue (kk_queue_bind_sparse)
+  * and Metal leaves ordering later work after them to us: wait for the queue's
+  * resource state stage. Earlier encoders end with a barrier before all queue
+@@ -421,6 +477,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+ 
+    kk_encoder_update_debug(cmd, cmd->metal.render);
++   kk_encoder_hb_queue_wait(cmd, cmd->metal.render, true);
+    kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
+    kk_cb_record_count(&cmd->record.render_passes);
+    if (state->render.samples > 1u) {
+@@ -493,6 +550,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+       cmd->metal.cmd_buf_used = true;
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
++      kk_encoder_hb_queue_wait(cmd, cmd->metal.compute, false);
+       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+       kk_cb_record_count(&cmd->record.compute_encoders);
+    }
+@@ -534,6 +592,8 @@ cs_get_pre_gfx(struct kk_cmd_buffer *cmd)
+       mtl_new_compute_command_encoder(cmd->metal.pre_gfx.cmd_buf);
+    mtl_compute_set_argument_table(encoder, cmd->argument_table);
+    kk_encoder_update_debug(cmd, encoder);
++   if (kk_hb_pass_overlap())
++      mtl_barrier_after_queue_stages_device(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    kk_encoder_wait_for_sparse_binds(cmd, encoder);
+    kk_cb_record_count(&cmd->record.compute_encoders);
+    cmd->metal.pre_gfx.compute = encoder;
+@@ -568,7 +628,7 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+    if ((is_render && cmd->state.gfx.occlusion.used) ||
+        debug_get_option_hb_alias_barriers())
+       mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-   else
++   else if (!kk_hb_pass_overlap())
+       mtl_barrier_after_stages_device(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    if (is_render)
+       cmd->state.gfx.occlusion.used = false;
+@@ -703,6 +763,8 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
++   kk_hb_vertex_wait_from_dependency(cmd, pDependencyInfo);
++
+    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
+     * barrier. To take advantage of this we need to remove the chaining of
+     * encoders. */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 8f1edb2..b17b9cd 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -271,6 +271,13 @@ struct kk_ts_stage_entry {
+ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
++   /* HB_KK_PASS_OVERLAP: encoders end without an all-stage barrier; each new
++    * one waits for the queue's earlier work instead, its fragment, dispatch and
++    * blit stages always, its vertex stage only when vertex_wait is set (a
++    * pipeline barrier or event wait whose destination includes vertex-side
++    * stages, or the start of the recording). */
++   bool hb_vertex_wait;
++
+    struct {
+       mtl_command_allocator *allocator;
+       /* The Metal command buffer being encoded, the last of cmd_bufs */
+@@ -512,4 +519,8 @@ void kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write);
+ 
+ void kk_cmd_buffer_set_label(struct kk_cmd_buffer *cb, const char *label);
+ 
++bool kk_hb_pass_overlap(void);
++void kk_hb_vertex_wait_from_dependency(struct kk_cmd_buffer *cmd,
++                                       const VkDependencyInfo *dep);
++
+ #endif
+diff --git a/src/kosmickrisp/vulkan/kk_event.c b/src/kosmickrisp/vulkan/kk_event.c
+index b97dda2..8126512 100644
+--- a/src/kosmickrisp/vulkan/kk_event.c
++++ b/src/kosmickrisp/vulkan/kk_event.c
+@@ -114,5 +114,8 @@ kk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
+                   const VkEvent *pEvents,
+                   const VkDependencyInfo *pDependencyInfos)
+ {
+-   /* We do nothing, event should already be set by the time we are here. */
++   /* Event should already be set by the time we are here (encoders run in
++    * order); with HB_KK_PASS_OVERLAP the next encoder waits for all of it. */
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   cmd->hb_vertex_wait = true;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+index 768f164..9d1d870 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -803,6 +803,7 @@ kk_sparse_zero_backed_image(struct kk_queue *queue, struct kk_image *image)
+    mtl_command_buffer *cmd_buf = mtl_new_command_buffer(dev->mtl_handle);
+    mtl_begin_command_buffer(cmd_buf, queue->sparse.zero_allocator);
+    mtl_compute_encoder *encoder = mtl_new_compute_command_encoder(cmd_buf);
++   mtl_barrier_after_queue_stages_device(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    for (uint32_t layer = 0u; layer < layout->layers; ++layer) {
+       for (uint32_t level = 0u; level < layout->levels; ++level) {
+          const uint32_t width = u_minify(layout->width_px, level);
