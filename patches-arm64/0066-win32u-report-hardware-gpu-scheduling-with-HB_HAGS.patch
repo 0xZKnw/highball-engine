@@ -1,0 +1,51 @@
+win32u: report hardware-accelerated GPU scheduling with HB_HAGS=1
+
+NtGdiDdDDIQueryAdapterInfo had no KMTQAITYPE_WDDM_2_7_CAPS and answered STATUS_NOT_IMPLEMENTED. NVIDIA
+Streamline's DLSS Frame Generation reads HwSchEnabled from it (D3DKMTEnumAdapters2 + D3DKMTQueryAdapterInfo,
+matched by LUID) and refuses to run without hardware scheduling. The query now answers, with every bit off
+unless HB_HAGS=1, which reports scheduling supported, enabled and enabled by default.
+---
+--- a/dlls/win32u/d3dkmt.c	2026-11-29 15:31:19
++++ b/dlls/win32u/d3dkmt.c	2026-11-29 15:32:04
+@@ -23,6 +23,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <stdlib.h>
+ #include <pthread.h>
+ 
+ #include "ntstatus.h"
+@@ -35,6 +36,7 @@
+ #include <d3d10.h>
+ #include <d3d11.h>
+ #include <d3d12.h>
++#include <d3dkmdt.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3dkmt);
+ 
+@@ -617,6 +619,25 @@
+         *value = KMT_DRIVERVERSION_WDDM_3_1;
+         return STATUS_SUCCESS;
+     }
++    case KMTQAITYPE_WDDM_2_7_CAPS:
++    {
++        D3DKMT_WDDM_2_7_CAPS *value = desc->pPrivateDriverData;
++        const char *hags = getenv( "HB_HAGS" );
++
++        if (desc->PrivateDriverDataSize < sizeof(*value))
++            return STATUS_INVALID_PARAMETER;
++
++        /* Hardware-accelerated GPU scheduling. Off unless HB_HAGS=1: frame generation through
++         * NVIDIA Streamline requires it to be reported on. */
++        value->Value = 0;
++        if (hags && hags[0] == '1')
++        {
++            value->HwSchSupported = 1;
++            value->HwSchEnabled = 1;
++            value->HwSchEnabledByDefault = 1;
++        }
++        return STATUS_SUCCESS;
++    }
+     default:
+     {
+         FIXME( "type %d not handled.\n", desc->Type );
