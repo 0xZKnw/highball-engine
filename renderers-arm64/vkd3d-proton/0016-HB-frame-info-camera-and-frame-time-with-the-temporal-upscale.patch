@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fh6-compat <noreply@localhost>
+Date: Sun, 29 Nov 2026 13:00:00 +0100
+Subject: [PATCH] vkd3d: the camera and the frame time go with the temporal upscale
+ (VkHbFrameInfo)
+
+A driver that interpolates frames (KosmicKrisp with the frame generation patch, on MetalFX's frame
+interpolator) needs the near and far planes, the vertical field of view and the frame time besides the depth
+and the motion vectors the upscale already carries. FSR 3.1's constants have them: tanHalfFOV, deltaTime, and the
+planes inside deviceToViewDepth. They go in a VkHbFrameInfo chained to VkHbTemporalUpscaleInfo, whose own layout
+stays as it is; a driver that does not know the structure skips it.
+---
+--- a/include/private/vkd3d_hb_upscale.h	2026-11-29 12:13:25
++++ b/include/private/vkd3d_hb_upscale.h	2026-11-29 12:13:25
+@@ -52,4 +52,19 @@
+     float preExposure;  /* the factor the color input was multiplied by */
+ } VkHbTemporalUpscaleInfo;
+ 
++/* Optional, in the pNext chain of VkHbTemporalUpscaleInfo: the camera and the frame time of the frame being
++ * upscaled, for a driver that also interpolates frames (KosmicKrisp with Highball's frame generation patch, on
++ * MetalFX's frame interpolator). A driver that does not know it skips it. */
++#define VK_STRUCTURE_TYPE_HB_FRAME_INFO ((VkStructureType)1000999301)
++
++typedef struct VkHbFrameInfo
++{
++    VkStructureType sType;
++    const void *pNext;
++    float cameraNear;   /* view space distances; cameraFar is 0 for an infinite far plane */
++    float cameraFar;
++    float tanHalfFovY;  /* tangent of half the vertical field of view */
++    float deltaTime;    /* seconds since the previous frame */
++} VkHbFrameInfo;
++
+ #endif /* __VKD3D_HB_UPSCALE_H */
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -9391,6 +9391,7 @@
+     enum hb_fsr_mode mode = hb_fsr_mode();
+     static uint32_t logged_passes;
+     VkHbTemporalUpscaleInfo info;
++    VkHbFrameInfo frame_info;
+     VkImage output, reactive;
+     const int32_t *i32;
+     const float *f;
+@@ -9490,6 +9491,32 @@
+     info.motionScaleY = f[21] * (float)(info.flags & VKD3D_HB_UPSCALE_MOTION_AT_OUTPUT ? i32[5] : i32[1]);
+     info.preExposure = hb_fsr_pre_exposure(info.context, f[29], info.flags & VKD3D_HB_UPSCALE_RESET);
+ 
++    /* The camera, for a driver that interpolates frames. FSR keeps the planes only as its device-to-view depth
++     * terms (deviceToViewDepth[0] and [1], dwords 12 and 13; ffxFsr3UpscalerContextDispatch,
++     * setupDeviceDepthToViewSpaceDepthParams): not inverted, -Q and Q * near with Q = far / (near - far), or
++     * 1 and -near for an infinite far plane; inverted, -Q and Q * far with Q = near / (far - near), or 0 and near. */
++    memset(&frame_info, 0, sizeof(frame_info));
++    frame_info.sType = VK_STRUCTURE_TYPE_HB_FRAME_INFO;
++    if (f[12] > 0.5f)
++    {
++        frame_info.cameraNear = -f[13] / f[12];
++        if (f[12] - 1.0f > 1.0e-6f)
++            frame_info.cameraFar = f[12] * frame_info.cameraNear / (f[12] - 1.0f);
++    }
++    else if (f[12] > -1.0e-6f)
++    {
++        frame_info.cameraNear = f[13];
++    }
++    else
++    {
++        frame_info.cameraFar = -f[13] / f[12];
++        frame_info.cameraNear = f[12] * frame_info.cameraFar / (f[12] - 1.0f);
++    }
++    frame_info.tanHalfFovY = f[26];
++    frame_info.deltaTime = f[28];
++    if (frame_info.cameraNear > 0.0f && frame_info.tanHalfFovY > 0.0f)
++        info.pNext = &frame_info;
++
+     d3d12_command_list_hb_upscale(list, list->hb_fsr.color, output, i32[0], i32[1], i32[4], i32[5], &info);
+     return true;
+ }
