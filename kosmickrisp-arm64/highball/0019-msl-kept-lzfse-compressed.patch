@@ -1,0 +1,390 @@
+kk: keep the MSL of programs LZFSE-compressed
+
+The MSL text of every program is kept for programs compiled on first use (min/max reduction twins) and for
+serialization into pipeline caches. As text it took 1067 MiB in Forza Horizon 6 (5.7k distinct sources, 22k shader
+objects). It is now kept compressed with libcompression's LZFSE and shared between identical sources (keyed by
+the compressed bytes, which are the same for the same text): 157 MiB there. msl_compile_data.code is a private
+plain copy that exists from nir_to_msl or deserialization until the program is compiled, then on demand
+(kk_compile_program unpacks every MSL of the program first and drops the copies after; serialization unpacks
+into a temporary). HB_KK_MSL_PACK=0 keeps the text as before. Links libcompression.
+
+A native Vulkan test (64 compute pipelines with 16 distinct specializations, pipeline cache data, a second
+pipeline cache built from that data, every pipeline dispatched and checked) passes with and without the switch,
+with the same cache data size.
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 223 +++++++++++++++++++++++++++++++++++++++++++++++++++++++------------
+ src/kosmickrisp/vulkan/kk_shader.h |   2 +
+ src/kosmickrisp/vulkan/meson.build |   2 +-
+ 3 files changed, 186 insertions(+), 41 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index c69921c..798c00f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -43,71 +43,167 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++/* MSL of every program, kept for programs compiled on first use and for
++ * serialization. As text it took gigabytes of RAM in big games (22k shader
++ * objects in Forza Horizon 6), so it is kept LZFSE-compressed and shared
++ * between identical sources (keyed by the compressed bytes, which are the
++ * same for the same text). msl_compile_data.code is a private plain copy
++ * that only exists while something needs the text: from nir_to_msl or
++ * deserialization until the program is compiled, then on demand
++ * (kk_msl_plain). HB_KK_MSL_PACK=0 keeps the text as before. */
++#include <compression.h>
++
+ struct kk_msl_source {
+-   char *code;
++   uint8_t *packed;
++   uint32_t packed_size, plain_size; /* plain_size includes the NUL */
+    uint64_t references;
+    uint32_t hash;
+ };
+ 
+ static simple_mtx_t kk_msl_sources_lock = SIMPLE_MTX_INITIALIZER;
+ static struct hash_table *kk_msl_sources;
++static uint64_t kk_msl_packed_B, kk_msl_plain_B, kk_msl_unique;
++
++DEBUG_GET_ONCE_BOOL_OPTION(hb_kk_msl_pack, "HB_KK_MSL_PACK", true)
++
++static uint32_t
++kk_msl_source_key_hash(const void *key)
++{
++   return ((const struct kk_msl_source *)key)->hash;
++}
++
++static bool
++kk_msl_source_key_equal(const void *a, const void *b)
++{
++   const struct kk_msl_source *x = a, *y = b;
++   return x->packed_size == y->packed_size && x->plain_size == y->plain_size &&
++          memcmp(x->packed, y->packed, x->packed_size) == 0;
++}
+ 
++void
++kk_msl_sources_stats(uint64_t *unique, uint64_t *plain_B, uint64_t *packed_B)
++{
++   simple_mtx_lock(&kk_msl_sources_lock);
++   *unique = kk_msl_unique;
++   *plain_B = kk_msl_plain_B;
++   *packed_B = kk_msl_packed_B;
++   simple_mtx_unlock(&kk_msl_sources_lock);
++}
++
++/* Stores the text of data->code (kept as the private plain copy) */
+ static void
+ kk_msl_source_intern(struct msl_compile_data *data)
+ {
+    data->source = NULL;
+-   if (data->code == NULL)
++   if (data->code == NULL || !debug_get_option_hb_kk_msl_pack())
+       return;
+ 
+-   const uint32_t hash = _mesa_hash_string(data->code);
+-   simple_mtx_lock(&kk_msl_sources_lock);
+-   if (kk_msl_sources == NULL)
+-      kk_msl_sources = _mesa_hash_table_create(
+-         NULL, _mesa_hash_string, _mesa_key_string_equal);
+-   if (kk_msl_sources == NULL) {
+-      simple_mtx_unlock(&kk_msl_sources_lock);
++   const size_t plain_size = strlen(data->code) + 1u;
++   uint8_t *scratch = malloc(plain_size + 64u);
++   if (scratch == NULL)
++      return;
++   size_t packed_size =
++      compression_encode_buffer(scratch, plain_size + 64u,
++                                (const uint8_t *)data->code, plain_size, NULL,
++                                COMPRESSION_LZFSE);
++   if (packed_size == 0u || packed_size > UINT32_MAX) {
++      free(scratch);
+       return;
+    }
+ 
+-   struct hash_entry *entry = _mesa_hash_table_search_pre_hashed(
+-      kk_msl_sources, hash, data->code);
++   struct kk_msl_source key = {
++      .packed = scratch,
++      .packed_size = (uint32_t)packed_size,
++      .plain_size = (uint32_t)plain_size,
++      .hash = _mesa_hash_data(scratch, packed_size),
++   };
++
++   simple_mtx_lock(&kk_msl_sources_lock);
++   if (kk_msl_sources == NULL)
++      kk_msl_sources = _mesa_hash_table_create(NULL, kk_msl_source_key_hash,
++                                               kk_msl_source_key_equal);
++   struct hash_entry *entry =
++      kk_msl_sources
++         ? _mesa_hash_table_search_pre_hashed(kk_msl_sources, key.hash, &key)
++         : NULL;
+    if (entry != NULL) {
+       struct kk_msl_source *source = entry->data;
+       source->references++;
+-      char *old = data->code;
+-      data->code = source->code;
+       data->source = source;
+       simple_mtx_unlock(&kk_msl_sources_lock);
+-      if (old != source->code)
+-         ralloc_free(old);
++      free(scratch);
+       return;
+    }
+ 
+    struct kk_msl_source *source = malloc(sizeof(*source));
+-   if (source == NULL) {
++   uint8_t *packed = malloc(packed_size);
++   if (kk_msl_sources == NULL || source == NULL || packed == NULL) {
+       simple_mtx_unlock(&kk_msl_sources_lock);
++      free(source);
++      free(packed);
++      free(scratch);
+       return;
+    }
+-
+-   char *compact = reralloc_size(NULL, data->code, strlen(data->code) + 1u);
+-   if (compact != NULL)
+-      data->code = compact;
+-   *source = (struct kk_msl_source){
+-      .code = data->code,
+-      .references = 1u,
+-      .hash = hash,
+-   };
+-   entry = _mesa_hash_table_insert_pre_hashed(
+-      kk_msl_sources, hash, source->code, source);
+-   if (entry == NULL) {
+-      free(source);
++   memcpy(packed, scratch, packed_size);
++   free(scratch);
++   *source = key;
++   source->packed = packed;
++   source->references = 1u;
++   if (_mesa_hash_table_insert_pre_hashed(kk_msl_sources, source->hash,
++                                          source, source) == NULL) {
+       simple_mtx_unlock(&kk_msl_sources_lock);
++      free(packed);
++      free(source);
+       return;
+    }
++   kk_msl_unique++;
++   kk_msl_plain_B += plain_size;
++   kk_msl_packed_B += packed_size;
+    data->source = source;
+    simple_mtx_unlock(&kk_msl_sources_lock);
+ }
+ 
++/* A plain copy of the text in a new ralloc buffer, or NULL */
++static char *
++kk_msl_unpack(const struct kk_msl_source *source)
++{
++   char *code = ralloc_array(NULL, char, source->plain_size);
++   if (code == NULL)
++      return NULL;
++   const size_t n = compression_decode_buffer(
++      (uint8_t *)code, source->plain_size, source->packed, source->packed_size,
++      NULL, COMPRESSION_LZFSE);
++   if (n != source->plain_size || code[source->plain_size - 1u] != '\0') {
++      mesa_loge("kk: could not unpack the MSL of a program (%zu of %u bytes)",
++                n, source->plain_size);
++      ralloc_free(code);
++      return NULL;
++   }
++   return code;
++}
++
++/* Makes data->code the program's text again; false if it can't */
++static bool
++kk_msl_plain(struct msl_compile_data *data)
++{
++   if (data->code != NULL)
++      return true;
++   if (data->source == NULL)
++      return false;
++   data->code = kk_msl_unpack(data->source);
++   return data->code != NULL;
++}
++
++/* Frees the plain copy when the text is kept packed */
++static void
++kk_msl_drop_plain(struct msl_compile_data *data)
++{
++   if (data->source != NULL && data->code != NULL) {
++      ralloc_free(data->code);
++      data->code = NULL;
++   }
++}
++
+ static void
+ kk_msl_source_copy(struct msl_compile_data *dst,
+                     const struct msl_compile_data *src)
+@@ -115,11 +211,12 @@ kk_msl_source_copy(struct msl_compile_data *dst,
+    if (src->source != NULL) {
+       simple_mtx_lock(&kk_msl_sources_lock);
+       src->source->references++;
+-      dst->source = src->source;
+-      dst->code = src->code;
+       simple_mtx_unlock(&kk_msl_sources_lock);
++      dst->source = src->source;
++      dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
+    } else {
+-      dst->code = ralloc_strdup(NULL, src->code);
++      dst->source = NULL;
++      dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
+       kk_msl_source_intern(dst);
+    }
+ }
+@@ -128,16 +225,19 @@ static void
+ kk_msl_source_finish(struct msl_compile_data *data)
+ {
+    struct kk_msl_source *source = data->source;
+-   if (source == NULL) {
+-      ralloc_free(data->code);
+-   } else {
++   ralloc_free(data->code);
++   if (source != NULL) {
+       simple_mtx_lock(&kk_msl_sources_lock);
+       bool last = --source->references == 0u;
+       if (last) {
+          struct hash_entry *entry = _mesa_hash_table_search_pre_hashed(
+-            kk_msl_sources, source->hash, source->code);
++            kk_msl_sources, source->hash, source);
+          assert(entry != NULL && entry->data == source);
+-         _mesa_hash_table_remove(kk_msl_sources, entry);
++         if (entry)
++            _mesa_hash_table_remove(kk_msl_sources, entry);
++         kk_msl_unique--;
++         kk_msl_plain_B -= source->plain_size;
++         kk_msl_packed_B -= source->packed_size;
+          if (kk_msl_sources->entries == 0u) {
+             _mesa_hash_table_destroy(kk_msl_sources, NULL);
+             kk_msl_sources = NULL;
+@@ -145,7 +245,7 @@ kk_msl_source_finish(struct msl_compile_data *data)
+       }
+       simple_mtx_unlock(&kk_msl_sources_lock);
+       if (last) {
+-         ralloc_free(source->code);
++         free(source->packed);
+          free(source);
+       }
+    }
+@@ -153,6 +253,34 @@ kk_msl_source_finish(struct msl_compile_data *data)
+    data->code = NULL;
+ }
+ 
++/* Every MSL of a program and of its min/max twin */
++static void
++kk_shader_for_each_msl(struct kk_shader *shader,
++                       void (*fn)(struct msl_compile_data *))
++{
++   for (uint32_t i = 0; i < MESA_SHADER_STAGES; i++)
++      fn(&shader->msl_data[i]);
++   fn(&shader->gs_main);
++   fn(&shader->gs_count);
++   fn(&shader->pre_gs);
++}
++
++static void
++kk_msl_plain_cb(struct msl_compile_data *data)
++{
++   kk_msl_plain(data);
++}
++
++static void
++kk_shader_drop_plain(struct kk_shader *shader)
++{
++   if (shader == NULL)
++      return;
++   kk_shader_for_each_msl(shader, kk_msl_drop_plain);
++   if (shader->minmax)
++      kk_shader_for_each_msl(shader->minmax, kk_msl_drop_plain);
++}
++
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+                    UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -2166,6 +2294,7 @@ static VkResult
+ kk_compile_program(struct kk_device *dev, struct kk_shader *s)
+ {
+    VkResult result;
++   kk_shader_for_each_msl(s, kk_msl_plain_cb);
+    if (s->info.stage == MESA_SHADER_COMPUTE) {
+       uint32_t local_size_threads = s->info.cs.local_size.x *
+                                     s->info.cs.local_size.y *
+@@ -2182,6 +2311,7 @@ kk_compile_program(struct kk_device *dev, struct kk_shader *s)
+          hb_memlog_note(s->info.stage == MESA_SHADER_COMPUTE ? 1 : 0, 1);
+       p_atomic_set(&s->pipeline_ready, true);
+    }
++   kk_shader_for_each_msl(s, kk_msl_drop_plain);
+    return result;
+ }
+ 
+@@ -2354,7 +2484,10 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       if (generated[i] || result != VK_SUCCESS)
+          kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
+       else
++      {
++         kk_shader_drop_plain(shaders[i]);
+          shaders_out[out_count++] = &shaders[i]->vk;
++      }
+    }
+ 
+    /* Clear the output array on failure. */
+@@ -2394,12 +2527,21 @@ kk_has_gs_count(const struct kk_shader_info *info)
+ static void
+ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
+ {
++   char *temp = NULL;
++   const char *code = data->code;
++   if (code == NULL && data->source != NULL)
++      code = temp = kk_msl_unpack(data->source);
++   if (code == NULL) {
++      blob->out_of_memory = true;
++      return;
++   }
+    uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
+-   uint32_t code_length = strlen(data->code) + 1;
++   uint32_t code_length = strlen(code) + 1;
+    blob_write_uint32(blob, entrypoint_length);
+    blob_write_uint32(blob, code_length);
+    blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
+-   blob_write_bytes(blob, data->code, code_length);
++   blob_write_bytes(blob, code, code_length);
++   ralloc_free(temp);
+ }
+ 
+ static void
+@@ -2543,6 +2685,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   kk_shader_drop_plain(shader);
+    *shader_out = &shader->vk;
+ 
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index ec561c1..664f354 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -183,6 +183,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+ 
+ extern const struct vk_device_shader_ops kk_device_shader_ops;
+ 
++void kk_msl_sources_stats(uint64_t *unique, uint64_t *plain_B, uint64_t *packed_B);
++
+ static inline nir_address_format
+ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+ {
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index af0beda..dd9b345 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -170,7 +170,7 @@ libkk = static_library(
+ libvulkan_kosmickrisp = shared_library(
+   'vulkan_kosmickrisp',
+   link_whole: [libkk],
+-  link_args: [ld_args_build_id, '-Wl,-undefined,dynamic_lookup'],
++  link_args: [ld_args_build_id, '-Wl,-undefined,dynamic_lookup', '-lcompression'],
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+ )
