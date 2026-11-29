@@ -1,0 +1,669 @@
+kk: HB_KK_MEMLOG, Metal-side memory, frame times and GPU time
+
+What the per-call-site table of 0014 cannot see, logged every 15 s (from vkQueueSubmit):
+- the Metal device's allocated size, the command allocators alive and their allocatedSize (a registry filled when
+  they are created; mtl_release unregisters them) and the process footprint;
+- the MSL kept for programs, as text and compressed (0019);
+- frames between presents: count, average, 1 % low and spikes; a spike (over twice the running average and 20 ms
+  more) is logged with what happened since the previous present: page-ins, swap-ins and decompressions of the
+  machine, programs compiled, sparse binds, command buffers re-recorded, new command allocators, CPU time in
+  vkQueueSubmit;
+- GPU time from every commit's feedback (GPUStartTime/GPUEndTime): busy share and time per frame, command buffers,
+  the longest one, the wait between commit and GPU start, and each command buffer over 40 ms;
+- a GPU profile by content: render passes (MSAA ones and their time), compute encoders, draws, dispatches, the GPU
+  time of command buffers doing each KosmicKrisp operation, and the five heaviest command buffers with their
+  record (kk_cb_record_format).
+This is how the command allocator growth (0018) and the MSL text (0019) were found.
+---
+ src/kosmickrisp/bridge/mtl_bridge.m   |   7 +++
+ src/kosmickrisp/bridge/mtl_device.h   |   4 ++
+ src/kosmickrisp/bridge/mtl_device.m   |  69 +++++++++++++++++++++-
+ src/kosmickrisp/bridge/mtl_framegen.m |  11 +++-
+ src/kosmickrisp/vulkan/kk_bo.c        | 207 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_bo.h        |   8 +++
+ src/kosmickrisp/vulkan/kk_cb_record.c |   2 +-
+ src/kosmickrisp/vulkan/kk_cb_record.h |   2 +
+ src/kosmickrisp/vulkan/kk_queue.c     | 109 ++++++++++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_sparse.c    |   3 +
+ 10 files changed, 418 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_bridge.m b/src/kosmickrisp/bridge/mtl_bridge.m
+index a5ef514..d215aa5 100644
+--- a/src/kosmickrisp/bridge/mtl_bridge.m
++++ b/src/kosmickrisp/bridge/mtl_bridge.m
+@@ -17,6 +17,7 @@
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLHeap.h>
+ #include <Metal/MTLEvent.h>
++#include <Metal/MTL4CommandAllocator.h>
+ 
+ #include <QuartzCore/CAMetalLayer.h>
+ 
+@@ -40,9 +41,15 @@
+    }
+ }
+ 
++bool mtl_hb_allocator_unregister(void *handle);
++
+ void
+ mtl_release(void *handle)
+ {
++   /* a command allocator's last reference goes through here (kk_cmd_pool, framegen) */
++   /* KosmicKrisp never retains an allocator: any release of one is its owner's last */
++   if (handle && [(NSObject *)handle conformsToProtocol:@protocol(MTL4CommandAllocator)])
++      mtl_hb_allocator_unregister(handle);
+    @autoreleasepool {
+       NSObject *obj = (NSObject *)handle;
+       [obj release];
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 6bfc495..3054574 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -35,6 +35,10 @@ uint32_t mtl_device_max_threadgroup_memory_length(mtl_device *dev);
+ uint64_t mtl_device_max_buffer_length(mtl_device *dev);
+ uint64_t mtl_device_recommended_max_working_set_size(mtl_device *dev);
+ uint64_t mtl_device_current_allocated_size(mtl_device *dev);
++void mtl_hb_allocator_register(void *allocator);
++bool mtl_hb_allocator_unregister(void *handle);
++uint64_t mtl_hb_allocators_allocated_size(uint32_t *count, uint64_t *largest);
++uint64_t mtl_hb_allocators_created(void);
+ uint32_t mtl_device_max_argument_buffer_sampler_count(mtl_device *dev);
+ 
+ /* Timestamp query */
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 4ab4958..1e6df33 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -417,12 +417,79 @@
+    }
+ }
+ 
++/* HB_KK_MEMLOG: every Metal 4 command allocator alive, to sum their allocatedSize (command memory
++ * Metal keeps outside the resources the device counts). mtl_release unregisters them. */
++#include <os/lock.h>
++#include <Metal/MTL4CommandAllocator.h>
++#define MTL_HB_ALLOCATORS_MAX 8192u
++static void *mtl_hb_allocators[MTL_HB_ALLOCATORS_MAX];
++static uint32_t mtl_hb_allocator_count;
++static uint64_t mtl_hb_allocators_ever;
++
++uint64_t
++mtl_hb_allocators_created(void)
++{
++   return __atomic_load_n(&mtl_hb_allocators_ever, __ATOMIC_RELAXED);
++}
++static os_unfair_lock mtl_hb_allocators_lock = OS_UNFAIR_LOCK_INIT;
++
++void
++mtl_hb_allocator_register(void *allocator)
++{
++   if (allocator == NULL)
++      return;
++   __atomic_fetch_add(&mtl_hb_allocators_ever, 1u, __ATOMIC_RELAXED);
++   os_unfair_lock_lock(&mtl_hb_allocators_lock);
++   if (mtl_hb_allocator_count < MTL_HB_ALLOCATORS_MAX)
++      mtl_hb_allocators[mtl_hb_allocator_count++] = [(id)allocator retain]; /* never dangling */
++   os_unfair_lock_unlock(&mtl_hb_allocators_lock);
++}
++
++bool
++mtl_hb_allocator_unregister(void *handle)
++{
++   bool found = false;
++   os_unfair_lock_lock(&mtl_hb_allocators_lock);
++   for (uint32_t i = 0; i < mtl_hb_allocator_count; i++) {
++      if (mtl_hb_allocators[i] == handle) {
++         mtl_hb_allocators[i] = mtl_hb_allocators[--mtl_hb_allocator_count];
++         found = true;
++         break;
++      }
++   }
++   os_unfair_lock_unlock(&mtl_hb_allocators_lock);
++   if (found)
++      [(id)handle release]; /* the registry's reference */
++   return found;
++}
++
++uint64_t
++mtl_hb_allocators_allocated_size(uint32_t *count, uint64_t *largest)
++{
++   uint64_t total = 0, max = 0;
++   @autoreleasepool {
++      os_unfair_lock_lock(&mtl_hb_allocators_lock);
++      for (uint32_t i = 0; i < mtl_hb_allocator_count; i++) {
++         uint64_t s = [(id<MTL4CommandAllocator>)mtl_hb_allocators[i] allocatedSize];
++         total += s;
++         if (s > max)
++            max = s;
++      }
++      *count = mtl_hb_allocator_count;
++      os_unfair_lock_unlock(&mtl_hb_allocators_lock);
++   }
++   *largest = max;
++   return total;
++}
++
+ mtl_command_allocator *
+ mtl_new_command_allocator(mtl_device *device)
+ {
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+-      return [dev newCommandAllocator];
++      id<MTL4CommandAllocator> a = [dev newCommandAllocator];
++      mtl_hb_allocator_register(a);
++      return a;
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_framegen.m b/src/kosmickrisp/bridge/mtl_framegen.m
+index 50dfb28..37e576b 100644
+--- a/src/kosmickrisp/bridge/mtl_framegen.m
++++ b/src/kosmickrisp/bridge/mtl_framegen.m
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "mtl_framegen.h"
++#include <stdbool.h>
++void mtl_hb_allocator_register(void *allocator);
++bool mtl_hb_allocator_unregister(void *handle);
+ 
+ #include <Metal/Metal.h>
+ #include <MetalFX/MetalFX.h>
+@@ -257,8 +260,10 @@
+          [(id<MTL4CommandQueue>)queue removeResidencySet:s->snap_residency];
+       [s->snap_residency release];
+       [s->dump_event release];
+-      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++)
++      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++) {
++         mtl_hb_allocator_unregister(s->allocators[i]);
+          [s->allocators[i] release];
++      }
+    }
+    free(s);
+ }
+@@ -272,8 +277,10 @@
+ {
+    if (!s->command_buffer) {
+       s->command_buffer = [dev newCommandBuffer];
+-      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++)
++      for (uint32_t i = 0; i < MTL_FRAMEGEN_ALLOCATORS; i++) {
+          s->allocators[i] = [dev newCommandAllocator];
++         mtl_hb_allocator_register(s->allocators[i]);
++      }
+       MTLResidencySetDescriptor *set_desc =
+          [[[MTLResidencySetDescriptor alloc] init] autorelease];
+       set_desc.initialCapacity = 4;
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 8b56de8..0c0f215 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -8,6 +8,7 @@
+ 
+ #include "kk_device.h"
+ #include "kk_physical_device.h"
++#include "kk_shader.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -15,6 +16,8 @@
+ #include "util/log.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_debug.h"
++#include "util/os_time.h"
++#include <mach/mach.h>
+ 
+ /* HB_KK_MEMLOG=1: live Metal heap bytes per allocation call site, logged as a table
+  * each time the total moves by 512 MiB. Tells KosmicKrisp's own allocations (command
+@@ -51,6 +54,24 @@ hb_memlog_report_locked(void)
+                 " (%" PRIu64 " MiB), buffers %" PRIu64 " (%" PRIu64 " MiB)",
+                 s[8] >> 20, s[0], s[1] >> 20, s[2], s[3] >> 20, s[4], s[5] >> 20, s[6], s[7] >> 20);
+    }
++   if (hb_dev) {
++      uint32_t n = 0;
++      uint64_t largest = 0;
++      const uint64_t alloc_B = mtl_hb_allocators_allocated_size(&n, &largest);
++      task_vm_info_data_t vm;
++      mach_msg_type_number_t vm_count = TASK_VM_INFO_COUNT;
++      const uint64_t footprint_B =
++         task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vm_count) == KERN_SUCCESS
++            ? vm.phys_footprint : 0;
++      uint64_t msl_n, msl_plain, msl_packed;
++      kk_msl_sources_stats(&msl_n, &msl_plain, &msl_packed);
++      mesa_loge("kk memlog: MSL kept packed: %" PRIu64 " sources, %" PRIu64 " MiB of text in %" PRIu64 " MiB",
++                msl_n, msl_plain >> 20, msl_packed >> 20);
++      mesa_loge("kk memlog: Metal device allocated %" PRIu64 " MiB; %u command allocators hold %" PRIu64
++                " MiB (largest %" PRIu64 " MiB); process footprint %" PRIu64 " MiB",
++                mtl_device_current_allocated_size(hb_dev->mtl_handle) >> 20, n, alloc_B >> 20,
++                largest >> 20, footprint_B >> 20);
++   }
+    for (unsigned i = 0; i < hb_nsites; i++) {
+       if (hb_sites[i].live_B >= (16ull << 20))
+          mesa_loge("kk memlog:   %6" PRIu64 " MiB %6" PRIu64 " BOs  %s:%d", hb_sites[i].live_B >> 20,
+@@ -87,6 +108,192 @@ hb_memlog_add(struct kk_device *dev, struct kk_bo *bo, const char *file, int lin
+    simple_mtx_unlock(&hb_mtx);
+ }
+ 
++/* Frame times at the CPU, between two presents. A spike (over twice the
++ * running average and 20 ms more) is logged with what happened since the
++ * previous present: page-ins and swap-ins of the whole machine, programs
++ * compiled, sparse binds, command buffers re-recorded, new command
++ * allocators, the CPU time in vkQueueSubmit. Every 15 s: frames, average,
++ * 1 % low and spikes. */
++#include <mach/mach_host.h>
++#include <mach/vm_statistics.h>
++
++static uint64_t hb_frame_counters[HB_FRAME_COUNTERS];
++
++void
++hb_frame_count(enum hb_frame_counter counter, uint64_t n)
++{
++   if (debug_get_option_hb_kk_memlog())
++      __atomic_fetch_add(&hb_frame_counters[counter], n, __ATOMIC_RELAXED);
++}
++
++struct hb_frame_snap {
++   uint64_t counters[HB_FRAME_COUNTERS];
++   int64_t programs;
++   uint64_t allocators, pageins, swapins, decompressions;
++};
++
++static void
++hb_frame_snapshot(struct hb_frame_snap *snap)
++{
++   for (unsigned i = 0; i < HB_FRAME_COUNTERS; i++)
++      snap->counters[i] = __atomic_load_n(&hb_frame_counters[i], __ATOMIC_RELAXED);
++   simple_mtx_lock(&hb_mtx);
++   snap->programs = hb_counters[0] + hb_counters[1];
++   simple_mtx_unlock(&hb_mtx);
++   snap->allocators = mtl_hb_allocators_created();
++   vm_statistics64_data_t vm;
++   mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++   static mach_port_t host = MACH_PORT_NULL; /* one send right, not one per frame */
++   if (host == MACH_PORT_NULL)
++      host = mach_host_self();
++   if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) ==
++       KERN_SUCCESS) {
++      snap->pageins = vm.pageins;
++      snap->swapins = vm.swapins;
++      snap->decompressions = vm.decompressions;
++   } else {
++      snap->pageins = snap->swapins = snap->decompressions = 0;
++   }
++}
++
++/* GPU side: busy time (merged intervals of the queue's command buffers),
++ * the number of them, the longest, and how long they waited between commit
++ * and GPU start, per 15 s window. */
++static struct {
++   simple_mtx_t mtx;
++   double last_end, busy, longest, queued;
++   uint64_t count, long_count;
++} hb_gpu = {.mtx = SIMPLE_MTX_INITIALIZER};
++
++void
++hb_frame_gpu(double commit, double start, double end)
++{
++   if (!debug_get_option_hb_kk_memlog() || !(end > start) || start <= 0.0)
++      return;
++   simple_mtx_lock(&hb_gpu.mtx);
++   const double from = MAX2(start, hb_gpu.last_end);
++   if (end > from)
++      hb_gpu.busy += end - from;
++   if (end > hb_gpu.last_end)
++      hb_gpu.last_end = end;
++   hb_gpu.count++;
++   if (end - start > hb_gpu.longest)
++      hb_gpu.longest = end - start;
++   if (end - start > 0.040) {
++      hb_gpu.long_count++;
++      if (hb_gpu.long_count <= 400u)
++         mesa_loge("kk gpu: one command buffer ran %.1f ms on the GPU (waited %.1f ms before starting)",
++                   (end - start) * 1e3, commit > 0.0 && start > commit ? (start - commit) * 1e3 : 0.0);
++   }
++   if (commit > 0.0 && start > commit)
++      hb_gpu.queued += start - commit;
++   simple_mtx_unlock(&hb_gpu.mtx);
++}
++
++#define HB_FRAME_BUCKETS 512u /* 1 ms each */
++static struct {
++   simple_mtx_t mtx;
++   uint64_t last_ns, window_start_ns;
++   double average_ms;
++   uint64_t frames, window_frames, window_spikes, logged;
++   double window_sum_ms;
++   uint32_t histogram[HB_FRAME_BUCKETS];
++   struct hb_frame_snap prev;
++} hb_frame = {.mtx = SIMPLE_MTX_INITIALIZER};
++
++void
++hb_frame_present(void)
++{
++   if (!debug_get_option_hb_kk_memlog())
++      return;
++   const uint64_t now = os_time_get_nano();
++   struct hb_frame_snap snap;
++   hb_frame_snapshot(&snap);
++
++   simple_mtx_lock(&hb_frame.mtx);
++   if (hb_frame.last_ns == 0u) {
++      hb_frame.last_ns = hb_frame.window_start_ns = now;
++      hb_frame.prev = snap;
++      simple_mtx_unlock(&hb_frame.mtx);
++      return;
++   }
++   const double ms = (now - hb_frame.last_ns) / 1e6;
++   hb_frame.last_ns = now;
++   hb_frame.frames++;
++   hb_frame.window_frames++;
++   hb_frame.window_sum_ms += ms;
++   hb_frame.histogram[MIN2((uint32_t)ms, HB_FRAME_BUCKETS - 1u)]++;
++
++   const double avg = hb_frame.average_ms;
++   const bool spike = hb_frame.frames > 60u && ms > 2.0 * avg && ms > avg + 20.0;
++   if (spike) {
++      hb_frame.window_spikes++;
++      if (hb_frame.logged++ < 3000u) {
++         const struct hb_frame_snap *p = &hb_frame.prev;
++         mesa_loge("kk spike: %.0f ms (average %.1f): machine page-ins %" PRIu64 ", swap-ins %" PRIu64
++                   ", decompressions %" PRIu64 "; programs compiled %" PRId64 ", sparse binds %" PRIu64
++                   ", command buffers re-recorded %" PRIu64 ", new command allocators %" PRIu64
++                   ", vkQueueSubmit CPU %.1f ms",
++                   ms, avg, snap.pageins - p->pageins, snap.swapins - p->swapins,
++                   snap.decompressions - p->decompressions, snap.programs - p->programs,
++                   snap.counters[HB_FRAME_SPARSE_BINDS] - p->counters[HB_FRAME_SPARSE_BINDS],
++                   snap.counters[HB_FRAME_RERECORDS] - p->counters[HB_FRAME_RERECORDS],
++                   snap.allocators - p->allocators,
++                   (snap.counters[HB_FRAME_SUBMIT_NS] - p->counters[HB_FRAME_SUBMIT_NS]) / 1e6);
++      }
++   } else {
++      /* the average follows normal frames only */
++      hb_frame.average_ms = avg == 0.0 ? ms : avg * 0.95 + ms * 0.05;
++   }
++   hb_frame.prev = snap;
++
++   if (now - hb_frame.window_start_ns >= 15000000000ull && hb_frame.window_frames) {
++      /* 1 % low: the frame time 1 % of the frames reach or exceed */
++      uint64_t want = (hb_frame.window_frames + 99u) / 100u, seen = 0;
++      uint32_t b = HB_FRAME_BUCKETS;
++      while (b > 0u && seen < want)
++         seen += hb_frame.histogram[--b];
++      mesa_loge("kk frames: %" PRIu64 " in %.0f s, average %.1f ms (%.1f fps), 1 %% low %u ms (%.1f fps), %" PRIu64 " spikes",
++                hb_frame.window_frames, (now - hb_frame.window_start_ns) / 1e9,
++                hb_frame.window_sum_ms / hb_frame.window_frames,
++                1000.0 * hb_frame.window_frames / hb_frame.window_sum_ms, b + 1u, 1000.0 / (b + 1u),
++                hb_frame.window_spikes);
++      simple_mtx_lock(&hb_gpu.mtx);
++      const double window_s = (now - hb_frame.window_start_ns) / 1e9;
++      mesa_loge("kk gpu: busy %.0f %% of the time (%.1f ms per frame), %" PRIu64
++                " command buffers, longest %.1f ms, waited %.1f ms on average between commit and GPU start",
++                100.0 * hb_gpu.busy / window_s, 1e3 * hb_gpu.busy / hb_frame.window_frames, hb_gpu.count,
++                hb_gpu.longest * 1e3, hb_gpu.count ? 1e3 * hb_gpu.queued / hb_gpu.count : 0.0);
++      hb_gpu.busy = hb_gpu.longest = hb_gpu.queued = 0.0;
++      hb_gpu.count = 0u;
++      simple_mtx_unlock(&hb_gpu.mtx);
++      memset(hb_frame.histogram, 0, sizeof(hb_frame.histogram));
++      hb_frame.window_frames = hb_frame.window_spikes = 0u;
++      hb_frame.window_sum_ms = 0.0;
++      hb_frame.window_start_ns = now;
++   }
++   simple_mtx_unlock(&hb_frame.mtx);
++}
++
++/* Called on every queue submit: a report every 15 s, since what grows may not be KosmicKrisp's own heaps */
++void
++hb_memlog_tick(struct kk_device *dev)
++{
++   static uint64_t next_ns;
++   if (!debug_get_option_hb_kk_memlog())
++      return;
++   const uint64_t now = os_time_get_nano();
++   if (now < next_ns)
++      return;
++   simple_mtx_lock(&hb_mtx);
++   if (now >= next_ns) {
++      next_ns = now + 15000000000ull;
++      hb_dev = dev;
++      hb_memlog_report_locked();
++   }
++   simple_mtx_unlock(&hb_mtx);
++}
++
+ void
+ hb_memlog_note(unsigned counter, int delta)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index 05b5af2..31cd149 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -62,5 +62,13 @@ void kk_bo_set_label(struct kk_bo *bo, const char *label);
+ /* HB_KK_MEMLOG counters shown with the heap table: 0 graphics programs with a
+  * Metal pipeline, 1 compute programs, 2 kk_shader objects */
+ void hb_memlog_note(unsigned counter, int delta);
++struct kk_device;
++void hb_memlog_tick(struct kk_device *dev);
++/* HB_KK_MEMLOG frame spikes: what happened between two presents that took long */
++enum hb_frame_counter { HB_FRAME_SPARSE_BINDS, HB_FRAME_RERECORDS, HB_FRAME_SUBMIT_NS, HB_FRAME_COUNTERS };
++void hb_frame_count(enum hb_frame_counter counter, uint64_t n);
++void hb_frame_present(void);
++/* GPU start/end of a committed Metal command buffer (seconds, one clock) and its commit time */
++void hb_frame_gpu(double commit, double start, double end);
+ 
+ #endif /* KK_BO_H */
+diff --git a/src/kosmickrisp/vulkan/kk_cb_record.c b/src/kosmickrisp/vulkan/kk_cb_record.c
+index 8f200af..357a9cf 100644
+--- a/src/kosmickrisp/vulkan/kk_cb_record.c
++++ b/src/kosmickrisp/vulkan/kk_cb_record.c
+@@ -150,7 +150,7 @@ kk_cb_record_log_excerpts(const struct kk_cb_record *record,
+    return lines;
+ }
+ 
+-static const char *const kk_cb_op_names[KK_CB_OP_COUNT] = {
++const char *const kk_cb_op_names[KK_CB_OP_COUNT] = {
+    [KK_CB_OP_CLEAR_ATTACHMENTS] = "clear-attachments",
+    [KK_CB_OP_CLEAR_IMAGE] = "clear-image",
+    [KK_CB_OP_BLIT_IMAGE] = "blit-image",
+diff --git a/src/kosmickrisp/vulkan/kk_cb_record.h b/src/kosmickrisp/vulkan/kk_cb_record.h
+index 707883b..51892f6 100644
+--- a/src/kosmickrisp/vulkan/kk_cb_record.h
++++ b/src/kosmickrisp/vulkan/kk_cb_record.h
+@@ -47,6 +47,8 @@ enum kk_cb_op {
+    KK_CB_OP_COUNT,
+ };
+ 
++extern const char *const kk_cb_op_names[KK_CB_OP_COUNT];
++
+ #define KK_CB_RECORD_PROGRAMS 8u
+ 
+ /* A Metal pipeline: render (vertex and fragment function MSL hashes) or
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 288a96a..7c4010d 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -6,6 +6,11 @@
+  */
+ 
+ #include "kk_queue.h"
++#include <stdio.h>
++#include <stddef.h>
++#include "util/simple_mtx.h"
++#include "util/u_debug.h"
++#include "kk_bo.h"
+ #include "kk_buffer.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_debug.h"
+@@ -309,6 +314,100 @@ kk_queue_log_slow_commit(struct kk_queue *queue,
+              data->tag, app, delay_ms, gpu_ms, feedback_ms);
+ }
+ 
++/* HB_KK_MEMLOG: where the GPU time goes, by what the command buffers contain.
++ * Every 15 s: totals of render passes, compute encoders, draws and
++ * dispatches; the GPU time of the command buffers doing each KosmicKrisp
++ * operation (a command buffer counts for every operation it does); the five
++ * heaviest command buffers with their content. */
++#define HB_PROF_TOP 5u
++static struct {
++   simple_mtx_t mtx;
++   uint64_t start_ns;
++   double gpu_ms;
++   uint64_t cbs, render_passes, msaa_passes, compute_encoders, draws,
++      indirect_draws, dispatches, metal_cbs, with_pre_render;
++   double op_ms[KK_CB_OP_COUNT], pre_render_ms, msaa_ms, compute_only_ms;
++   uint32_t op_n[KK_CB_OP_COUNT];
++   double top_ms[HB_PROF_TOP];
++   char top[HB_PROF_TOP][448];
++} hb_prof = {.mtx = SIMPLE_MTX_INITIALIZER};
++
++DEBUG_GET_ONCE_BOOL_OPTION(hb_kk_memlog_prof, "HB_KK_MEMLOG", false)
++
++static void
++hb_gpu_profile(const struct kk_cb_record *cb, double gpu_ms)
++{
++   if (!debug_get_option_hb_kk_memlog_prof() || !(gpu_ms >= 0.0) || gpu_ms > 10000.0)
++      return;
++   const uint64_t now = os_time_get_nano();
++   simple_mtx_lock(&hb_prof.mtx);
++   if (hb_prof.start_ns == 0u)
++      hb_prof.start_ns = now;
++   hb_prof.gpu_ms += gpu_ms;
++   hb_prof.cbs++;
++   hb_prof.render_passes += cb->render_passes;
++   hb_prof.msaa_passes += cb->msaa_render_passes;
++   hb_prof.compute_encoders += cb->compute_encoders;
++   hb_prof.draws += cb->draws;
++   hb_prof.indirect_draws += cb->indirect_draws;
++   hb_prof.dispatches += cb->dispatches;
++   hb_prof.metal_cbs += cb->metal_cmd_bufs;
++   for (uint32_t i = 0; i < KK_CB_OP_COUNT; i++) {
++      if (cb->ops & (1u << i)) {
++         hb_prof.op_ms[i] += gpu_ms;
++         hb_prof.op_n[i]++;
++      }
++   }
++   bool pre_render = false;
++   for (uint32_t i = 0; i < cb->program_count; i++)
++      pre_render |= cb->programs[i].pre_render;
++   if (pre_render) {
++      hb_prof.pre_render_ms += gpu_ms;
++      hb_prof.with_pre_render++;
++   }
++   if (cb->msaa_render_passes)
++      hb_prof.msaa_ms += gpu_ms;
++   if (cb->render_passes == 0u)
++      hb_prof.compute_only_ms += gpu_ms;
++   uint32_t slot = HB_PROF_TOP;
++   for (uint32_t i = 0; i < HB_PROF_TOP; i++) {
++      if (gpu_ms > hb_prof.top_ms[i] &&
++          (slot == HB_PROF_TOP || hb_prof.top_ms[i] < hb_prof.top_ms[slot]))
++         slot = i;
++   }
++   if (slot < HB_PROF_TOP) {
++      hb_prof.top_ms[slot] = gpu_ms;
++      kk_cb_record_format(cb, hb_prof.top[slot], sizeof(hb_prof.top[slot]));
++   }
++
++   if (now - hb_prof.start_ns >= 15000000000ull) {
++      const double s = (now - hb_prof.start_ns) / 1e9;
++      mesa_loge("kk gpu profile (%.0f s): %" PRIu64 " command buffers, %.0f ms GPU; %" PRIu64
++                " render passes (%" PRIu64 " MSAA, %.0f ms), %" PRIu64 " compute encoders, %" PRIu64
++                " draws (%" PRIu64 " indirect), %" PRIu64 " dispatches, %" PRIu64
++                " Metal command buffers; compute only %.0f ms; with GS/tessellation compute passes %" PRIu64 " (%.0f ms)",
++                s, hb_prof.cbs, hb_prof.gpu_ms, hb_prof.render_passes, hb_prof.msaa_passes, hb_prof.msaa_ms,
++                hb_prof.compute_encoders, hb_prof.draws, hb_prof.indirect_draws, hb_prof.dispatches,
++                hb_prof.metal_cbs, hb_prof.compute_only_ms, hb_prof.with_pre_render, hb_prof.pre_render_ms);
++      char ops[512];
++      size_t n = 0;
++      ops[0] = '\0';
++      for (uint32_t i = 0; i < KK_CB_OP_COUNT && n < sizeof(ops); i++) {
++         if (hb_prof.op_n[i])
++            n += snprintf(ops + n, sizeof(ops) - n, " %s %u (%.0f ms)", kk_cb_op_names[i],
++                          hb_prof.op_n[i], hb_prof.op_ms[i]);
++      }
++      mesa_loge("kk gpu profile: command buffers doing:%s", ops);
++      for (uint32_t i = 0; i < HB_PROF_TOP; i++) {
++         if (hb_prof.top_ms[i] > 0.0)
++            mesa_loge("kk gpu profile: heavy %.1f ms: %s", hb_prof.top_ms[i], hb_prof.top[i]);
++      }
++      memset(&hb_prof.gpu_ms, 0, sizeof(hb_prof) - offsetof(__typeof__(hb_prof), gpu_ms));
++      hb_prof.start_ns = now;
++   }
++   simple_mtx_unlock(&hb_prof.mtx);
++}
++
+ /* The commit's outcome, for kk_queue_log_failure and MESA_KK_DEBUG=cbs */
+ static void
+ kk_queue_note_feedback(struct kk_queue *queue,
+@@ -330,6 +429,9 @@ kk_queue_note_feedback(struct kk_queue *queue,
+    const struct kk_cb_record cb = record->cb;
+    mtx_unlock(&queue->mutex);
+ 
++   if (recorded && data->gpu_start > 0.0)
++      hb_gpu_profile(&cb, (data->gpu_end - data->gpu_start) * 1000.0);
++
+    if (KK_DEBUG(CBS) && recorded) {
+       char app[64], text[448];
+       kk_device_app_name(kk_queue_device(queue), app, sizeof(app));
+@@ -380,6 +482,7 @@ commit_callback(struct mtl_feedback_data *data)
+    struct kk_queue *queue = &((struct kk_device *)data->user_data)->queue;
+ 
+    kk_queue_check_feedback(queue, data);
++   hb_frame_gpu(data->commit_time, data->gpu_start, data->gpu_end);
+    kk_queue_feedback_done(queue, data);
+ }
+ 
+@@ -391,6 +494,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+    struct kk_device *dev = kk_queue_device(queue);
+ 
+    kk_queue_check_feedback(queue, data);
++   hb_frame_gpu(data->commit_time, data->gpu_start, data->gpu_end);
+ 
+    /* Completion callbacks are called from multiple threads, so we need to
+     * ensure the access to queue resources is safe. */
+@@ -544,7 +648,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+    if (vk_queue_is_lost(&queue->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
++   const uint64_t hb_submit_start = os_time_get_nano();
+    kk_hb_upscale_trim(dev);
++   hb_memlog_tick(dev);
+ 
+    for (struct vk_sync_wait *wait = submit->waits,
+                             *end = submit->waits + submit->wait_count;
+@@ -581,6 +687,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+ 
+       if (cmd_buffer->drawable) {
++         hb_frame_present();
+          kk_hb_framegen_present(queue, cmd_buffer);
+          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
+                                              cmd_buffer->drawable);
+@@ -595,6 +702,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+        * changed after recording. */
+       if (cmd_buffer->submitted ||
+           kk_cmd_buffer_needs_minmax_replay(cmd_buffer)) {
++         hb_frame_count(HB_FRAME_RERECORDS, 1u);
+          VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+          if (result != VK_SUCCESS)
+             return result;
+@@ -620,6 +728,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+                        signal->signal_value);
+    }
+ 
++   hb_frame_count(HB_FRAME_SUBMIT_NS, os_time_get_nano() - hb_submit_start);
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+index 9d1d870..9e2386f 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -919,6 +919,9 @@ void
+ kk_queue_bind_sparse(struct kk_queue *queue,
+                      const struct vk_queue_submit *submit)
+ {
++   hb_frame_count(HB_FRAME_SPARSE_BINDS, submit->buffer_bind_count +
++                                            submit->image_opaque_bind_count +
++                                            submit->image_bind_count);
+    struct util_dynarray released;
+    util_dynarray_init(&released, NULL);
+    bool unmapped = false;
