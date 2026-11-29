@@ -1,0 +1,161 @@
+kk: reset Metal 4 command allocators and share the free ones device-wide
+
+A Metal 4 command allocator only gives its memory back on reset, and even then it keeps the largest size it
+reached: reset marks that memory reusable, release frees it (measured on an M5: 200 allocators after a large
+recording hold 3.75 GB, still 3.75 GB after reset, freed on release). The allocators went back to the pool at the
+end of every recording without a reset, so they grew with every frame recorded into them. Forza Horizon 6 then
+held 1421 of them with 7.2 GiB, growing about 1 GB every 30 s while driving, and the Mac swapped.
+
+Allocators are now reset when the Vulkan command buffer is reset or destroyed (nothing encoded with them is
+pending then) and go to one device-wide LIFO free list, so idle command buffers hold none and the warm ones are
+reused. The list keeps up to 256 (HB_KK_FREE_ALLOCATORS): with 48, FH6 created 64-120 new allocators in most slow
+frames, and a fresh allocator costs about 1.2 ms of CPU per large recording. FH6 after the change: about 1.2-1.4
+GiB in 500-680 allocators, stable; process footprint 25.6 -> 18.9 GB at the same point of a session.
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 35 ++++++++++++++++++++++++++++-------
+ src/kosmickrisp/vulkan/kk_cmd_pool.c   | 45 ++++++++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 68 insertions(+), 12 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 33ce5ea..1798c5e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -79,8 +79,8 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    kk_cmd_release_cmd_bufs(cmd);
+ }
+ 
+-/* Ends Metal command buffer recording and returns allocators to pool for
+- * reuse */
++/* Ends Metal command buffer recording. The allocators stay with the command
++ * buffer: they hold its encoded commands until it is reset or destroyed. */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+ {
+@@ -92,12 +92,31 @@ end_recording(struct kk_cmd_buffer *cmd)
+       util_dynarray_num_elements(&cmd->metal.cmd_bufs, mtl_command_buffer *),
+       UINT16_MAX);
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
++}
++
++/* Metal 4 command allocators only give their memory back on reset, which is
++ * safe once no command buffer encoded with them is pending: when the Vulkan
++ * command buffer is reset or destroyed (the application waited for it, or
++ * the queue's completion handler reset a re-recorded one). Returning them to
++ * the pool without a reset at the end of every recording made them grow with
++ * every frame recorded into them, gigabytes of command memory over a play
++ * session. A reset never shrinks them either, so they go back to the
++ * device-wide free list (kk_cmd_pool_return_allocator) rather than staying
++ * with an idle command buffer. */
++static void
++kk_cmd_reset_allocators(struct kk_cmd_buffer *cmd, bool return_to_pool)
++{
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+-   kk_cmd_pool_return_allocator(pool, cmd->metal.allocator);
+-   cmd->metal.allocator = NULL;
+-   if (cmd->metal.pre_gfx.allocator) {
+-      kk_cmd_pool_return_allocator(pool, cmd->metal.pre_gfx.allocator);
+-      cmd->metal.pre_gfx.allocator = NULL;
++   mtl_command_allocator **allocators[2] = {&cmd->metal.allocator,
++                                             &cmd->metal.pre_gfx.allocator};
++   for (unsigned i = 0u; i < 2u; ++i) {
++      if (*allocators[i] == NULL)
++         continue;
++      mtl_command_allocator_reset(*allocators[i]);
++      if (return_to_pool) {
++         kk_cmd_pool_return_allocator(pool, *allocators[i]);
++         *allocators[i] = NULL;
++      }
+    }
+ }
+ 
+@@ -115,6 +134,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
++   kk_cmd_reset_allocators(cmd, true);
+    kk_cmd_release_cmd_bufs(cmd);
+    if (cmd->metal.cmd_buf)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+@@ -205,6 +225,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
+    kk_cmd_release_resources(dev, cmd);
++   kk_cmd_reset_allocators(cmd, true); /* idle command buffers hold no allocator */
+ 
+    cmd->uploader.bo = NULL;
+    cmd->uploader.offset = 0;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index e2c2fc8..b606f41 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -15,6 +15,9 @@
+ 
+ #include "vk_common_entrypoints.h"
+ 
++#include "util/simple_mtx.h"
++#include <stdlib.h>
++
+ static VkResult
+ kk_cmd_bo_create(struct kk_cmd_pool *pool, struct kk_cmd_bo **bo_out)
+ {
+@@ -85,23 +88,55 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+    }
+ }
+ 
++/* Metal 4 command allocators keep the largest size they ever reached: reset only
++ * marks that memory reusable. Kept per Vulkan command buffer (or per command pool),
++ * hundreds of idle allocators held gigabytes (1421 holding 7 GiB in Forza Horizon 6).
++ * Free ones live in one device-wide LIFO list instead, so the warm ones get reused,
++ * and the ones beyond KK_FREE_ALLOCATORS_MAX are released (HB_KK_FREE_ALLOCATORS). */
++#define KK_FREE_ALLOCATORS_MAX 256u
++static simple_mtx_t kk_free_allocators_lock = SIMPLE_MTX_INITIALIZER;
++static mtl_command_allocator *kk_free_allocators[256];
++static unsigned kk_free_allocator_count;
++
++static unsigned
++kk_free_allocators_max(void)
++{
++   static int max = -1;
++   if (max < 0) {
++      const char *env = getenv("HB_KK_FREE_ALLOCATORS");
++      max = env ? MIN2(atoi(env), 256) : (int)KK_FREE_ALLOCATORS_MAX;
++      if (max < 0)
++         max = 0;
++   }
++   return (unsigned)max;
++}
++
+ mtl_command_allocator *
+ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+ {
+-   if (util_dynarray_num_elements(&pool->metal.free_allocators,
+-                                  mtl_command_allocator *) > 0u)
+-      return util_dynarray_pop(&pool->metal.free_allocators,
+-                               mtl_command_allocator *);
++   simple_mtx_lock(&kk_free_allocators_lock);
++   mtl_command_allocator *allocator =
++      kk_free_allocator_count ? kk_free_allocators[--kk_free_allocator_count] : NULL;
++   simple_mtx_unlock(&kk_free_allocators_lock);
++   if (allocator)
++      return allocator;
+ 
+    struct kk_device *dev = kk_cmd_pool_device(pool);
+    return mtl_new_command_allocator(dev->mtl_handle);
+ }
+ 
++/* The allocator must have been reset: nothing pending was encoded with it */
+ void
+ kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+                              mtl_command_allocator *allocator)
+ {
+-   util_dynarray_append(&pool->metal.free_allocators, allocator);
++   simple_mtx_lock(&kk_free_allocators_lock);
++   const bool kept = kk_free_allocator_count < kk_free_allocators_max();
++   if (kept)
++      kk_free_allocators[kk_free_allocator_count++] = allocator;
++   simple_mtx_unlock(&kk_free_allocators_lock);
++   if (!kept)
++      mtl_release(allocator);
+ }
+ 
+ mtl_command_buffer *
