@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fh6-compat <noreply@localhost>
+Date: Sun, 29 Nov 2026 18:45:00 +0100
+Subject: [PATCH] vkd3d: Catmull-Rom filter for the stretched fullscreen swapchain blit
+
+When the game's swapchain is smaller than the window (Forza Horizon 6 at 2560x1662 in a 3024x1964 window), the
+fullscreen blit stretches it with a bilinear sample, which softens the whole picture. It now takes 16 texels
+(texelFetch) with a Catmull-Rom filter, which keeps edges and text sharper. Same cost order on Apple GPUs.
+---
+ libs/vkd3d/shaders/fs_swapchain_fullscreen.frag | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/shaders/fs_swapchain_fullscreen.frag b/libs/vkd3d/shaders/fs_swapchain_fullscreen.frag
+index 7a43cb30..d861ac57 100644
+--- a/libs/vkd3d/shaders/fs_swapchain_fullscreen.frag
++++ b/libs/vkd3d/shaders/fs_swapchain_fullscreen.frag
+@@ -4,7 +4,30 @@ layout(location = 0) out vec4 FragColor;
+ layout(location = 0) in vec2 vUV;
+ layout(set = 0, binding = 0) uniform sampler2D Tex;
+ 
++/* Highball: the back buffer is stretched to the window (2560x1662 into 3024x1964, say) with a Catmull-Rom filter
++ * (16 texel fetches) instead of bilinear, which blurs every frame. It interpolates: at equal sizes, every pixel comes
++ * out unchanged. */
++vec4 catmull_rom_weights(float t)
++{
++  float t2 = t * t, t3 = t2 * t;
++  return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
++}
++
+ void main()
+ {
+-  FragColor = textureLod(Tex, vUV, 0.0);
++  ivec2 size = textureSize(Tex, 0);
++  vec2 p = vUV * vec2(size) - 0.5;
++  vec2 f = fract(p);
++  ivec2 b = ivec2(floor(p)) - 1;
++  vec4 wx = catmull_rom_weights(f.x), wy = catmull_rom_weights(f.y);
++  vec4 c = vec4(0.0);
++  for (int j = 0; j < 4; j++)
++  {
++    vec4 row = vec4(0.0);
++    for (int i = 0; i < 4; i++)
++      row += wx[i] * texelFetch(Tex, clamp(b + ivec2(i, j), ivec2(0), size - 1), 0);
++    c += wy[j] * row;
++  }
++  /* the negative lobes may undershoot; HDR back buffers may go above 1 */
++  FragColor = max(c, vec4(0.0));
+ }
