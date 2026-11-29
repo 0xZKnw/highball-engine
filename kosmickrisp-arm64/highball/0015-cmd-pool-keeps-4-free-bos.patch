@@ -1,0 +1,19 @@
+kk: keep 4 free upload BOs per command pool, not 32
+
+Every 128 KiB command buffer upload BO is its own MTLHeap. vkd3d-proton creates many command pools,
+and each kept up to 32 idle BOs: Forza Horizon 6 held 5,619 of them (702 MiB) on a 24 GB Mac that was
+swapping. Four still covers a frame's reuse; beyond that BOs are freed.
+---
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -15,7 +15,9 @@
+ #include "util/u_dynarray.h"
+ 
+ #define KK_CMD_BO_SIZE     (1024 * 128)
+-#define KK_CMD_POOL_BO_MAX 32
++/* Free 128 KiB upload BOs a pool keeps for reuse, each its own MTLHeap. vkd3d-proton
++ * makes many pools: Forza Horizon 6 held 5,619 of these BOs (702 MiB), most idle. */
++#define KK_CMD_POOL_BO_MAX 4
+ 
+ /* Recyclable command buffer BO, used for both push buffers and upload */
+ struct kk_cmd_bo {
