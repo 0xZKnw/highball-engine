@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fh6-compat <noreply@localhost>
+Date: Sun, 29 Nov 2026 03:30:00 +0100
+Subject: [PATCH] vkd3d: with log_memory_budget, allocations, frees and reserved
+ fallbacks are logged at ERR
+
+Highball game recipes pin VKD3D_DEBUG=err, so the INFO budget log and the FIXME for reserved
+resources falling back to fully committed memory never reach the launch log. With
+HB_VKD3D_CONFIG=log_memory_budget (patch 0012 appends it to VKD3D_CONFIG) they are written at ERR,
+prefixed "HB memlog:". Without the flag nothing changes. Used to tell the memory vkd3d asks of the
+driver from what Metal holds (Forza Horizon 6 at High: 14 GB of IOAccelerator, swap, device lost).
+---
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -844,8 +844,8 @@
+ 
+         if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET)
+         {
+-            INFO("Freeing memory of type %u, new total allocated size %"PRIu64" MiB.\n",
+-                    allocation->vk_memory_type, *type_current / (1024 * 1024));
++            ERR("HB memlog: freeing %"PRIu64" KiB of memory type %u, new total allocated size %"PRIu64" MiB.\n",
++                    allocation->size / 1024, allocation->vk_memory_type, *type_current / (1024 * 1024));
+ 
+             if (rebar_budget)
+             {
+@@ -1022,7 +1022,7 @@
+ 
+             if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET)
+             {
+-                INFO("Allocated %"PRIu64" KiB of %s memory of type %u, new total allocated size %"PRIu64" MiB.\n",
++                ERR("HB memlog: allocated %"PRIu64" KiB of %s memory of type %u, new total allocated size %"PRIu64" MiB.\n",
+                         allocate_info.allocationSize / 1024,
+                         respect_budget ? "budgeted" : "internal non-budgeted",
+                         allocate_info.memoryTypeIndex, *type_current / (1024 * 1024));
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4679,7 +4679,7 @@
+      * fallback as unsupported sparse image formats, including for buffers. */
+     if (!device->device_info.features2.features.sparseBinding)
+     {
+-        FIXME("Sparse binding is unavailable, falling back to committed resource. "
++        if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET) ERR("HB memlog: " "Sparse binding is unavailable, falling back to committed resource. "
+               "Dimension %u, width %"PRIu64", height %u, layers %u. VRAM bloat expected.\n",
+                 desc->Dimension, desc->Width, desc->Height, desc->DepthOrArraySize);
+         return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
+@@ -4699,7 +4699,7 @@
+         if (vkd3d_popcount(format->vk_aspect_mask) == 1 &&
+                 !(format->supported_sparse_sample_counts & desc->SampleDesc.Count))
+         {
+-            FIXME("Sparse is not supported for vk_format %d with %u samples, falling back to committed resource. "
++            if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET) ERR("HB memlog: " "Sparse is not supported for vk_format %d with %u samples, falling back to committed resource. "
+                   "Dimensions: width %u, height %u, level %u, layers %u. VRAM bloat expected.\n",
+                     format->vk_format, desc->SampleDesc.Count,
+                     (unsigned int)desc->Width, desc->Height,
