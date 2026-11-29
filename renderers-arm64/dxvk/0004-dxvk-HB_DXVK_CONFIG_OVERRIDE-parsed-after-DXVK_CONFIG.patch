@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fh6-compat <noreply@localhost>
+Date: Sun, 29 Nov 2026 02:30:00 +0100
+Subject: [PATCH 4/4] dxvk: HB_DXVK_CONFIG_OVERRIDE, parsed after DXVK_CONFIG so its
+ values win
+
+Highball rewrites DXVK_CONFIG from the game recipe on every launch (Recipe.syncScopedEnvironment),
+so a player cannot change one of its options, e.g. the memory budget Forza Horizon 6 sizes its pools
+from. On a 24 GB Mac the recipe budget (0.375 x RAM, 8192 MB device and shared memory) drove swap
+to 11.4 GB in a 43-minute session, with "Low Streaming Bandwidth" and freezes. This variable uses the
+same syntax and is read last.
+---
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index a92edbd8..01aa72ee 100644
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -1757,6 +1757,7 @@ namespace dxvk {
+     // Load either $DXVK_CONFIG_FILE or $PWD/dxvk.conf
+     std::string filePath = env::getEnvVar("DXVK_CONFIG_FILE");
+     std::string confLine = env::getEnvVar("DXVK_CONFIG");
++    std::string overrideLine = env::getEnvVar("HB_DXVK_CONFIG_OVERRIDE");
+ 
+     if (filePath == "")
+       filePath = "dxvk.conf";
+@@ -1764,7 +1765,7 @@ namespace dxvk {
+     // Open the file if it exists
+     std::ifstream stream(str::topath(filePath.c_str()).c_str());
+ 
+-    if (!stream && confLine.empty())
++    if (!stream && confLine.empty() && overrideLine.empty())
+       return config;
+ 
+     // Initialize parser context
+@@ -1794,6 +1795,18 @@ namespace dxvk {
+         parseUserConfigLine(config, ctx, std::string(l.data(), l.size()));
+     }
+ 
++    // HB_DXVK_CONFIG_OVERRIDE: the same syntax as DXVK_CONFIG, parsed last so its
++    // values win. A wrapper that writes DXVK_CONFIG from a game recipe on every
++    // launch leaves the player no way to change one of its options; this one is
++    // the player's own.
++    if (!overrideLine.empty()) {
++      ctx.active = true;
++      Logger::info(str::format("Found config override env: ", overrideLine));
++
++      for(auto l : str::split(overrideLine, ";"))
++        parseUserConfigLine(config, ctx, std::string(l.data(), l.size()));
++    }
++
+     return config;
+   }
+ 
