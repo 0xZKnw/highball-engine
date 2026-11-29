@@ -1,0 +1,164 @@
+kk: publish frames in flight for a frame limiter (fh6-compat's nvapi Reflex)
+
+When $WINEPREFIX/drive_c/hb-ngx exists, the driver maps kk-frames.bin there (one page, magic 'HBKF') and keeps two
+counters in it: presents submitted, and presents whose last command buffer finished on the GPU (from the commit
+feedback; a present whose commit already finished counts at once). fh6-compat's nvapi reads it in NvAPI_D3D_Sleep
+and holds the next frame while more than one frame is on the GPU, which is what NVIDIA Reflex does with the
+driver's own knowledge. HB_KK_FRAMES_FILE=0 turns it off. Forza Horizon 6: 1.00 frame on the GPU at Sleep on
+average, no timeouts.
+---
+ src/kosmickrisp/vulkan/kk_queue.c | 113 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 7c4010d..9615188 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -408,6 +408,109 @@ hb_gpu_profile(const struct kk_cb_record *cb, double gpu_ms)
+    simple_mtx_unlock(&hb_prof.mtx);
+ }
+ 
++/* Frames in flight for a frame limiter outside the driver (fh6-compat's nvapi
++ * Reflex): a page in $WINEPREFIX/drive_c/hb-ngx/kk-frames.bin, when that
++ * folder exists, holds how many presents were submitted and how many of them
++ * finished on the GPU. HB_KK_FRAMES_FILE=0 turns it off. */
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++struct hb_frames_page {
++   uint32_t magic; /* 'HBKF' */
++   uint32_t version;
++   volatile uint64_t presented;
++   volatile uint64_t completed;
++   volatile uint64_t gpu_end_ns; /* host clock of the last completion, informative */
++};
++
++#define HB_FRAMES_RING 16u
++static struct {
++   simple_mtx_t mtx;
++   int state; /* 0 untried, 1 mapped, -1 off */
++   struct hb_frames_page *page;
++   uint64_t seq[HB_FRAMES_RING]; /* commit seq of each present not finished yet */
++   unsigned head, count;
++   uint64_t done_max; /* the highest commit seq finished */
++} hb_frames = {.mtx = SIMPLE_MTX_INITIALIZER};
++
++static void
++hb_frames_map_locked(void)
++{
++   hb_frames.state = -1;
++   const char *off = getenv("HB_KK_FRAMES_FILE");
++   const char *prefix = getenv("WINEPREFIX");
++   if ((off && off[0] == '0') || prefix == NULL)
++      return;
++   char dir[1024], path[1100];
++   snprintf(dir, sizeof(dir), "%s/drive_c/hb-ngx", prefix);
++   struct stat st;
++   if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))
++      return;
++   snprintf(path, sizeof(path), "%s/kk-frames.bin", dir);
++   int fd = open(path, O_RDWR | O_CREAT, 0644);
++   if (fd < 0)
++      return;
++   if (ftruncate(fd, 4096) != 0) {
++      close(fd);
++      return;
++   }
++   void *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   close(fd);
++   if (map == MAP_FAILED)
++      return;
++   hb_frames.page = map;
++   hb_frames.page->presented = 0;
++   hb_frames.page->completed = 0;
++   hb_frames.page->version = 1;
++   __atomic_store_n(&hb_frames.page->magic, 0x464b4248u, __ATOMIC_RELEASE);
++   hb_frames.state = 1;
++   mesa_logi("kk: frames in flight published in %s", path);
++}
++
++/* After a submission that presents: its last commit is the present's */
++static void
++hb_frames_presented(uint64_t last_seq)
++{
++   simple_mtx_lock(&hb_frames.mtx);
++   if (hb_frames.state == 0)
++      hb_frames_map_locked();
++   if (hb_frames.state == 1) {
++      if (hb_frames.count == HB_FRAMES_RING) { /* lost feedback: drop the oldest */
++         hb_frames.head = (hb_frames.head + 1u) % HB_FRAMES_RING;
++         hb_frames.count--;
++         __atomic_add_fetch(&hb_frames.page->completed, 1u, __ATOMIC_RELEASE);
++      }
++      __atomic_add_fetch(&hb_frames.page->presented, 1u, __ATOMIC_RELEASE);
++      if (last_seq <= hb_frames.done_max) { /* already finished on the GPU */
++         __atomic_add_fetch(&hb_frames.page->completed, 1u, __ATOMIC_RELEASE);
++      } else {
++         hb_frames.seq[(hb_frames.head + hb_frames.count) % HB_FRAMES_RING] = last_seq;
++         hb_frames.count++;
++      }
++   }
++   simple_mtx_unlock(&hb_frames.mtx);
++}
++
++/* A commit finished on the GPU: every present at or before it is done */
++static void
++hb_frames_completed(uint64_t seq)
++{
++   if (hb_frames.state != 1)
++      return;
++   simple_mtx_lock(&hb_frames.mtx);
++   if (seq > hb_frames.done_max)
++      hb_frames.done_max = seq;
++   while (hb_frames.count && hb_frames.seq[hb_frames.head] <= seq) {
++      hb_frames.head = (hb_frames.head + 1u) % HB_FRAMES_RING;
++      hb_frames.count--;
++      __atomic_add_fetch(&hb_frames.page->completed, 1u, __ATOMIC_RELEASE);
++      hb_frames.page->gpu_end_ns = os_time_get_nano();
++   }
++   simple_mtx_unlock(&hb_frames.mtx);
++}
++
+ /* The commit's outcome, for kk_queue_log_failure and MESA_KK_DEBUG=cbs */
+ static void
+ kk_queue_note_feedback(struct kk_queue *queue,
+@@ -431,6 +534,7 @@ kk_queue_note_feedback(struct kk_queue *queue,
+ 
+    if (recorded && data->gpu_start > 0.0)
+       hb_gpu_profile(&cb, (data->gpu_end - data->gpu_start) * 1000.0);
++   hb_frames_completed(data->tag);
+ 
+    if (KK_DEBUG(CBS) && recorded) {
+       char app[64], text[448];
+@@ -649,6 +753,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       return VK_ERROR_DEVICE_LOST;
+ 
+    const uint64_t hb_submit_start = os_time_get_nano();
++   bool hb_presents = false;
+    kk_hb_upscale_trim(dev);
+    hb_memlog_tick(dev);
+ 
+@@ -687,6 +792,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+ 
+       if (cmd_buffer->drawable) {
++         hb_presents = true;
+          hb_frame_present();
+          kk_hb_framegen_present(queue, cmd_buffer);
+          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
+@@ -720,6 +826,13 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       }
+    }
+ 
++   if (hb_presents) {
++      mtx_lock(&queue->mutex);
++      const uint64_t last_seq = queue->commit_seq;
++      mtx_unlock(&queue->mutex);
++      hb_frames_presented(last_seq);
++   }
++
+    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
+       struct vk_sync_signal *signal = &submit->signals[i];
+       struct kk_sync_timeline *sync =
