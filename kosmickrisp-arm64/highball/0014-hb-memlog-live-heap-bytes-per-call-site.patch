@@ -1,0 +1,319 @@
+kk: HB_KK_MEMLOG=1 logs live Metal heap bytes per allocation call site
+
+Forza Horizon 6 on the arm64 route: vkd3d-proton asked KosmicKrisp for about 5.5 GB of device memory
+(vkd3d log_memory_budget), while footprint showed 14.4 GB of IOAccelerator memory in the game process,
+swap, then a device lost. Every kk_bo now carries its kk_alloc_bo / kk_alloc_sparse_bo call site, and
+with HB_KK_MEMLOG=1 a table of live bytes per site is logged each time the total moves by 512 MiB.
+The table also counts live graphics and compute programs (one Metal pipeline each) and kk_shader
+objects. Without the variable nothing is counted.
+Each report also lists the device residency set by kind (heaps, sparse textures, other textures,
+buffers) with Metal's own allocatedSize.
+---
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -26,6 +26,8 @@
+    /* map was imported from a host pointer; mtl_handle, if set, is a private
+     * heap that only backs tiled images */
+    bool host_import;
++   /* HB_KK_MEMLOG: index + 1 of the call site that allocated it, 0 if untracked */
++   uint16_t hb_site;
+ };
+ 
+ struct kk_ptr {
+@@ -37,12 +39,17 @@
+    uint32_t offset;
+ };
+ 
+-VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+-                     uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
++VkResult kk_alloc_bo_at(const char *file, int line, struct kk_device *dev,
++                        struct vk_object_base *log_obj, uint64_t size_B,
++                        uint64_t align_B, struct kk_bo **bo_out);
+ /* A BO whose heap can back placement sparse resources (64 KiB pages) */
+-VkResult kk_alloc_sparse_bo(struct kk_device *dev,
+-                            struct vk_object_base *log_obj, uint64_t size_B,
+-                            struct kk_bo **bo_out);
++VkResult kk_alloc_sparse_bo_at(const char *file, int line,
++                               struct kk_device *dev,
++                               struct vk_object_base *log_obj, uint64_t size_B,
++                               struct kk_bo **bo_out);
++/* The call site goes with every BO, for HB_KK_MEMLOG=1 */
++#define kk_alloc_bo(...) kk_alloc_bo_at(__FILE__, __LINE__, __VA_ARGS__)
++#define kk_alloc_sparse_bo(...) kk_alloc_sparse_bo_at(__FILE__, __LINE__, __VA_ARGS__)
+ 
+ void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo);
+ 
+@@ -52,4 +59,8 @@
+ 
+ void kk_bo_set_label(struct kk_bo *bo, const char *label);
+ 
++/* HB_KK_MEMLOG counters shown with the heap table: 0 graphics programs with a
++ * Metal pipeline, 1 compute programs, 2 kk_shader objects */
++void hb_memlog_note(unsigned counter, int delta);
++
+ #endif /* KK_BO_H */
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -12,7 +12,106 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+ #include "util/u_memory.h"
++#include "util/log.h"
++#include "util/simple_mtx.h"
++#include "util/u_debug.h"
+ 
++/* HB_KK_MEMLOG=1: live Metal heap bytes per allocation call site, logged as a table
++ * each time the total moves by 512 MiB. Tells KosmicKrisp's own allocations (command
++ * buffer uploads, descriptor pools, queries...) from the device memory a program asked for. */
++#define HB_MEMLOG_SITES 64
++static struct {
++   const char *file;
++   int line;
++   uint64_t live_B, count;
++} hb_sites[HB_MEMLOG_SITES];
++static unsigned hb_nsites;
++static uint64_t hb_live_B, hb_reported_B;
++static int64_t hb_counters[3];
++static struct kk_device *hb_dev;
++static const char *const hb_counter_names[3] = {"graphics programs", "compute programs", "shader objects"};
++static simple_mtx_t hb_mtx = SIMPLE_MTX_INITIALIZER;
++DEBUG_GET_ONCE_BOOL_OPTION(hb_kk_memlog, "HB_KK_MEMLOG", false)
++
++static void
++hb_memlog_report_locked(void)
++{
++   mesa_loge("kk memlog: %" PRIu64 " MiB live in %u call sites", hb_live_B >> 20, hb_nsites);
++   for (unsigned i = 0; i < 3; i++)
++      mesa_loge("kk memlog:   %8" PRId64 " %s", hb_counters[i], hb_counter_names[i]);
++   if (hb_dev) {
++      uint64_t s[9];
++      simple_mtx_lock(&hb_dev->residency_set.mutex);
++      mtl_residency_set_hb_stats(hb_dev->residency_set.handle, s);
++      simple_mtx_unlock(&hb_dev->residency_set.mutex);
++      mesa_loge("kk memlog: residency set %" PRIu64 " MiB: heaps %" PRIu64 " (%" PRIu64
++                " MiB), sparse textures %" PRIu64 " (%" PRIu64 " MiB), other textures %" PRIu64
++                " (%" PRIu64 " MiB), buffers %" PRIu64 " (%" PRIu64 " MiB)",
++                s[8] >> 20, s[0], s[1] >> 20, s[2], s[3] >> 20, s[4], s[5] >> 20, s[6], s[7] >> 20);
++   }
++   for (unsigned i = 0; i < hb_nsites; i++) {
++      if (hb_sites[i].live_B >= (16ull << 20))
++         mesa_loge("kk memlog:   %6" PRIu64 " MiB %6" PRIu64 " BOs  %s:%d", hb_sites[i].live_B >> 20,
++                   hb_sites[i].count, hb_sites[i].file, hb_sites[i].line);
++   }
++}
++
++static void
++hb_memlog_add(struct kk_device *dev, struct kk_bo *bo, const char *file, int line)
++{
++   if (!debug_get_option_hb_kk_memlog())
++      return;
++   simple_mtx_lock(&hb_mtx);
++   hb_dev = dev;
++   unsigned i;
++   for (i = 0; i < hb_nsites; i++)
++      if (hb_sites[i].line == line && hb_sites[i].file == file)
++         break;
++   if (i == hb_nsites && hb_nsites < HB_MEMLOG_SITES) {
++      hb_sites[i].file = file;
++      hb_sites[i].line = line;
++      hb_nsites++;
++   }
++   if (i < hb_nsites) {
++      hb_sites[i].live_B += bo->size_B;
++      hb_sites[i].count++;
++      bo->hb_site = i + 1;
++      hb_live_B += bo->size_B;
++      if (hb_live_B >= hb_reported_B + (512ull << 20)) {
++         hb_reported_B = hb_live_B;
++         hb_memlog_report_locked();
++      }
++   }
++   simple_mtx_unlock(&hb_mtx);
++}
++
++void
++hb_memlog_note(unsigned counter, int delta)
++{
++   if (!debug_get_option_hb_kk_memlog() || counter >= 3)
++      return;
++   simple_mtx_lock(&hb_mtx);
++   hb_counters[counter] += delta;
++   simple_mtx_unlock(&hb_mtx);
++}
++
++static void
++hb_memlog_remove(struct kk_bo *bo)
++{
++   if (!bo->hb_site)
++      return;
++   simple_mtx_lock(&hb_mtx);
++   unsigned i = bo->hb_site - 1;
++   hb_sites[i].live_B -= bo->size_B;
++   hb_sites[i].count--;
++   hb_live_B -= bo->size_B;
++   if (hb_live_B + (512ull << 20) <= hb_reported_B) {
++      hb_reported_B = hb_live_B;
++      hb_memlog_report_locked();
++   }
++   simple_mtx_unlock(&hb_mtx);
++}
++
+ #if DETECT_OS_APPLE
+ #include <mach/mach_init.h>
+ #include <mach/mach_vm.h>
+@@ -21,9 +120,9 @@
+ /* sparse: the heap can back 64 KiB pages of placement sparse resources
+  * (Vulkan sparse binding), which rounds its size to 64 KiB. */
+ static VkResult
+-kk_alloc_bo_heap(struct kk_device *dev, struct vk_object_base *log_obj,
+-                 uint64_t size_B, uint64_t align_B, bool sparse,
+-                 struct kk_bo **bo_out)
++kk_alloc_bo_heap(const char *file, int line, struct kk_device *dev,
++                 struct vk_object_base *log_obj, uint64_t size_B,
++                 uint64_t align_B, bool sparse, struct kk_bo **bo_out)
+ {
+    VkResult result = VK_SUCCESS;
+ 
+@@ -69,6 +168,7 @@
+    bo->cpu = mtl_get_contents(map);
+ 
+    kk_device_add_heap_to_residency_set(dev, handle);
++   hb_memlog_add(dev, bo, file, line);
+ 
+    *bo_out = bo;
+    return result;
+@@ -82,23 +182,27 @@
+ }
+ 
+ VkResult
+-kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+-            uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
++kk_alloc_bo_at(const char *file, int line, struct kk_device *dev,
++               struct vk_object_base *log_obj, uint64_t size_B,
++               uint64_t align_B, struct kk_bo **bo_out)
+ {
+-   return kk_alloc_bo_heap(dev, log_obj, size_B, align_B, false, bo_out);
++   return kk_alloc_bo_heap(file, line, dev, log_obj, size_B, align_B, false,
++                           bo_out);
+ }
+ 
+ VkResult
+-kk_alloc_sparse_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+-                   uint64_t size_B, struct kk_bo **bo_out)
++kk_alloc_sparse_bo_at(const char *file, int line, struct kk_device *dev,
++                      struct vk_object_base *log_obj, uint64_t size_B,
++                      struct kk_bo **bo_out)
+ {
+-   return kk_alloc_bo_heap(dev, log_obj, size_B, KK_SPARSE_PAGE_SIZE_B, true,
+-                           bo_out);
++   return kk_alloc_bo_heap(file, line, dev, log_obj, size_B,
++                           KK_SPARSE_PAGE_SIZE_B, true, bo_out);
+ }
+ 
+ void
+ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+ {
++   hb_memlog_remove(bo);
+    /* A host pointer import keeps its buffer resident, and has a heap only once
+     * a tiled image was bound to it */
+    if (bo->mtl_handle)
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -990,6 +990,10 @@
+    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+ 
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
++
++   hb_memlog_note(2, -1);
++   if (shader->pipeline_ready)
++      hb_memlog_note(shader->info.stage == MESA_SHADER_COMPUTE ? 1 : 0, -1);
+ 
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+       mtl_release(pipe->cs);
+@@ -1228,6 +1232,8 @@
+    mesa_shader_stage stage = nir->info.stage;
+    shader = vk_shader_zalloc(&dev->vk, &kk_shader_ops, stage, pAllocator,
+                              sizeof(*shader));
++   if (shader)
++      hb_memlog_note(2, 1);
+    if (shader == NULL) {
+       ralloc_free(nir);
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -2172,6 +2178,8 @@
+    }
+    if (result == VK_SUCCESS) {
+       kk_digest_program(s);
++      if (!s->pipeline_ready)
++         hb_memlog_note(s->info.stage == MESA_SHADER_COMPUTE ? 1 : 0, 1);
+       p_atomic_set(&s->pipeline_ready, true);
+    }
+    return result;
+@@ -2501,6 +2509,8 @@
+ 
+    struct kk_shader *shader = vk_shader_zalloc(
+       &dev->vk, &kk_shader_ops, info.stage, pAllocator, sizeof(*shader));
++   if (shader)
++      hb_memlog_note(2, 1);
+    if (shader == NULL)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+@@ -2512,6 +2522,8 @@
+    if (info.minmax_sets) {
+       shader->minmax = vk_shader_zalloc(&dev->vk, &kk_shader_ops, info.stage,
+                                         pAllocator, sizeof(*shader));
++      if (shader->minmax)
++         hb_memlog_note(2, 1);
+       if (shader->minmax == NULL) {
+          result = VK_ERROR_OUT_OF_HOST_MEMORY;
+          goto fail;
+--- a/src/kosmickrisp/bridge/mtl_residency_set.h	2026-11-29 04:05:52
++++ b/src/kosmickrisp/bridge/mtl_residency_set.h	2026-11-29 04:05:52
+@@ -15,6 +15,11 @@
+ void mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                          mtl_allocation *allocation);
+ void mtl_residency_set_commit(mtl_residency_set *residency_set);
++/* HB_KK_MEMLOG: count and allocatedSize of the set's allocations by kind:
++ * out[0,1] heaps, out[2,3] sparse textures, out[4,5] other textures,
++ * out[6,7] buffers, out[8] the set's own allocatedSize */
++void mtl_residency_set_hb_stats(mtl_residency_set *residency_set,
++                                uint64_t out[9]);
+ void mtl_residency_set_request_residency(mtl_residency_set *residency_set);
+ void mtl_residency_set_end_residency(mtl_residency_set *residency_set);
+ 
+--- a/src/kosmickrisp/bridge/mtl_residency_set.m	2026-11-29 04:05:52
++++ b/src/kosmickrisp/bridge/mtl_residency_set.m	2026-11-29 04:05:52
+@@ -9,6 +9,8 @@
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLResidencySet.h>
+ #include <Metal/MTLTexture.h>
++#include <Metal/MTLHeap.h>
++#include <Metal/MTLBuffer.h>
+ 
+ /* A non-sparse texture buffer is a view of an already resident MTLBuffer,
+  * not another backing allocation. Registering every view separately fills
+@@ -101,3 +103,25 @@
+       [set endResidency];
+    }
+ }
++
++void
++mtl_residency_set_hb_stats(mtl_residency_set *residency_set, uint64_t out[9])
++{
++   @autoreleasepool {
++      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
++      for (unsigned i = 0; i < 9; i++)
++         out[i] = 0;
++      for (id<MTLAllocation> a in set.allAllocations) {
++         unsigned k;
++         if ([a conformsToProtocol:@protocol(MTLHeap)])
++            k = 0;
++         else if ([a conformsToProtocol:@protocol(MTLTexture)])
++            k = ((id<MTLTexture>)a).isSparse ? 2 : 4;
++         else
++            k = 6;
++         out[k] += 1;
++         out[k + 1] += a.allocatedSize;
++      }
++      out[8] = set.allocatedSize;
++   }
++}
